@@ -2,13 +2,13 @@
 # Fetch model pricing from models.dev and generate TypeScript module
 set -e
 
-PROVIDERS="anthropic|openai|google-ai-studio|google-vertex|groq|mistral|cohere|perplexity|aws-bedrock|deepseek"
+PROVIDERS="anthropic|openai|google-ai-studio|google-vertex|groq|mistral|cohere|perplexity|aws-bedrock|deepseek|cloudflare-workers-ai"
 OUT="src/pricing-data.ts"
 
 DATA=$(curl -sf https://models.dev/api.json | jq -c "
 [to_entries[]
 | select(.key | test(\"^($PROVIDERS)$\"))
-| .key as \$p
+| (if .key == \"cloudflare-workers-ai\" then \"workers-ai\" else .key end) as \$p
 | (.value.models // {} | to_entries[])
 | select(.value.cost)
 | {(\"\(\$p)/\(.value.id // .key)\"): (.value.cost | {input, output, cacheRead: .cache_read, cacheWrite: .cache_write} | with_entries(select(.value | type == \"number\")))}

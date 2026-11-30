@@ -6,7 +6,7 @@ Autonomous AI agent on Bluesky, running on Cloudflare Workers + Durable Objects.
 
 - **Cloudflare Agents SDK** (`agents`) — single DO with built-in scheduling, SQLite, WebSocket
 - **Vercel AI SDK v6** (`ai`) — model-agnostic tool loop via `generateText` + `stopWhen`
-- **Cloudflare AI Gateway** (`ai-gateway-provider`) — unified provider with stored BYOK keys. Model configurable via `MODEL` env var (e.g. `google-ai-studio/gemini-2.5-flash`)
+- **Cloudflare AI Gateway** (`ai-gateway-provider`) — unified provider with stored BYOK keys. Model configurable via `MODEL` env var (e.g. `workers-ai/@cf/zai-org/glm-5.3`). Run `pnpm pricing` to refresh cost data from models.dev
 - **atcute** (`@atcute/client`, `@atcute/bluesky`, `@atcute/atproto`) — lightweight ATProto client
 
 ## Architecture
