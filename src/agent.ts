@@ -641,7 +641,7 @@ export class Wisp extends DurableObject<Env> {
 				system,
 				prompt: fullPrompt,
 				tools,
-				stopWhen: stepCountIs(3),
+				stopWhen: stepCountIs(8),
 			});
 
 			for (const step of result.steps) {
