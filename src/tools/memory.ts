@@ -1,5 +1,6 @@
+import type { Context } from "@earendil-works/chord/context";
 import type { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
-import { defineTool } from "@earendil-works/pi-durable";
+import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { sqlOn, type Sql } from "../db.js";
 import { json } from "./result.js";
@@ -38,6 +39,13 @@ interface NoteToSelf {
 	status: string;
 	created_at: number;
 	completed_at: number | null;
+}
+
+/**
+ * The row's dedupe key, memoized in the call's task so a call rerun after a restart finds the row it already wrote.
+ */
+function rowKey(api: ToolExecutionApi, context: Context): Promise<string> {
+	return api.memo("row", crypto.randomUUID(), context);
 }
 
 export function memoryTools(db: DurableObjectSqliteDatabase) {
@@ -104,8 +112,8 @@ export function memoryTools(db: DurableObjectSqliteDatabase) {
 				summary: str({ description: "One-line summary of the interaction" }),
 			}),
 			replay: "safe",
-			async execute({ user_did, direction, type, uri, summary }, api) {
-				const toolCall = String(api.taskId);
+			async execute({ user_did, direction, type, uri, summary }, api, context) {
+				const toolCall = await rowKey(api, context);
 				await db.transaction(async (tx) => {
 					const sql = sqlOn(tx);
 					const [existing] = await sql`SELECT id FROM interactions WHERE tool_call = ${toolCall}`;
@@ -132,9 +140,9 @@ export function memoryTools(db: DurableObjectSqliteDatabase) {
 				content: str({ description: "The observation or thought" }),
 			}),
 			replay: "safe",
-			async execute({ topic, content }, api) {
+			async execute({ topic, content }, api, context) {
 				await sql`INSERT INTO journal (topic, content, created_at, tool_call)
-					VALUES (${topic}, ${content}, ${Date.now()}, ${String(api.taskId)})
+					VALUES (${topic}, ${content}, ${Date.now()}, ${await rowKey(api, context)})
 					ON CONFLICT(tool_call) WHERE tool_call IS NOT NULL DO NOTHING`;
 				return json({ logged: true });
 			},
@@ -213,9 +221,9 @@ export function memoryTools(db: DurableObjectSqliteDatabase) {
 				content: str({ description: "What you want to think about or investigate" }),
 			}),
 			replay: "safe",
-			async execute({ topic, content }, api) {
+			async execute({ topic, content }, api, context) {
 				await sql`INSERT INTO notes_to_self (topic, content, created_at, tool_call)
-					VALUES (${topic}, ${content}, ${Date.now()}, ${String(api.taskId)})
+					VALUES (${topic}, ${content}, ${Date.now()}, ${await rowKey(api, context)})
 					ON CONFLICT(tool_call) WHERE tool_call IS NOT NULL DO NOTHING`;
 				return json({ queued: true });
 			},

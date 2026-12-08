@@ -3,7 +3,14 @@ import { ok } from "@atcute/client";
 import type { Did } from "@atcute/lexicons";
 import { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness, type HarnessSettings } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	createRegistry,
+	Harness,
+	LiveDoc,
+	ROOT_CONVERSATION_ID,
+	type HarnessSettings,
+} from "@earendil-works/pi-durable";
 import { PiHarness } from "agents/harness/pi";
 import { Lifecycle } from "agents/lifecycle";
 import { createAI } from "agents/models/pi-ai";
@@ -64,17 +71,20 @@ export class Wisp extends DurableObject<Env> {
 	private readonly readSql = readSqlOn(this.ctx.storage);
 	private readonly ai = createAI({ binding: this.env.AI, id: this.env.CF_AIG_GATEWAY_ID });
 	private readonly model = this.ai(this.env.MODEL);
+	private readonly models = (() => {
+		const models = createModels();
+		models.setProvider(this.ai.provider);
+		return models;
+	})();
 
 	private readonly harness = new PiHarness({
 		harness: ({ storage, context, instrument }) => {
-			const models = createModels();
-			models.setProvider(this.ai.provider);
 			const registry = createRegistry();
 			registry.install(wispExtension(this.db, bluesky, this.model));
 			return Harness.open(
 				storage,
 				instrument({
-					models,
+					models: this.models,
 					registry,
 					settings: this.settings(),
 					onReport: (report) => console.error("Pi report:", report),
@@ -92,13 +102,15 @@ export class Wisp extends DurableObject<Env> {
 			think: () => this.think(`think:${this.slot(THINKING_INTERVAL_SECONDS)}`),
 			checkTimeline: () =>
 				this.checkTimeline(`timeline:${this.slot(TIMELINE_CHECK_INTERVAL_SECONDS)}`),
-			post: (_payload: unknown, schedule: { id: string }) => this.post(`post:${schedule.id}`),
+			post: (_payload: unknown, schedule: { id: string }) =>
+				this.post(`post:${schedule.id}`, schedule.id),
 		},
 	});
 
 	readonly lifecycle = Lifecycle.install(this).use(this.harness).use(this.scheduler);
 
 	private agentDid: Did | undefined;
+	private loggedRunFailure: string | undefined;
 	private ws: WebSocket | null = null;
 	private cursor: number | undefined;
 	private lastCursorPersist = 0;
@@ -139,6 +151,11 @@ export class Wisp extends DurableObject<Env> {
 	}
 
 	async onStart() {
+		if (!this.models.getModel(this.model.provider, this.model.id)) {
+			throw new Error(
+				`MODEL ${JSON.stringify(this.env.MODEL)} is not a model the Workers AI provider lists, so no run could answer. Set it to a Workers AI id such as @cf/zai-org/glm-5.3.`,
+			);
+		}
 		await migrate(this.db);
 		await this.importKvState();
 
@@ -153,7 +170,8 @@ export class Wisp extends DurableObject<Env> {
 
 		if (await getState(this.sql, "started")) {
 			await this.ensureSchedules();
-			await this.connectJetstream();
+			// Not awaited: startup runs inside blockConcurrencyWhile, and a slow Bluesky login would hold it.
+			void this.connectJetstream();
 		}
 	}
 
@@ -186,11 +204,19 @@ export class Wisp extends DurableObject<Env> {
 		await this.scheduler.every(REFLECTION_INTERVAL_SECONDS, "reflect");
 		await this.scheduler.every(THINKING_INTERVAL_SECONDS, "think");
 		await this.scheduler.every(TIMELINE_CHECK_INTERVAL_SECONDS, "checkTimeline");
+		await this.ensurePostScheduled();
+	}
+
+	/**
+	 * Schedule the next spontaneous post unless one is pending. `running` is the post job calling this: it stays
+	 * listed until it completes, and after a restart it may run again having already scheduled its successor.
+	 */
+	private async ensurePostScheduled(running?: string) {
 		const schedules = await this.scheduler.list();
-		if (!schedules.some((schedule) => schedule.callback === "post")) {
-			const nextPostTime = Number(await getState(this.sql, "next_post_time"));
-			await this.scheduleNextPost(nextPostTime > Date.now() ? new Date(nextPostTime) : undefined);
-		}
+		if (schedules.some((schedule) => schedule.callback === "post" && schedule.id !== running))
+			return;
+		const nextPostTime = Number(await getState(this.sql, "next_post_time"));
+		await this.scheduleNextPost(nextPostTime > Date.now() ? new Date(nextPostTime) : undefined);
 	}
 
 	private async scheduleNextPost(at?: Date) {
@@ -231,6 +257,7 @@ export class Wisp extends DurableObject<Env> {
 				session: {
 					busy: await session.busy(),
 					pending: await this.harness.pending(),
+					lastRunFailure: await this.runFailure(),
 				},
 				jetstream: {
 					connected: this.ws?.readyState === WebSocket.OPEN,
@@ -287,7 +314,21 @@ export class Wisp extends DurableObject<Env> {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
 			await this.connectJetstream();
 		}
+		await this.ensurePostScheduled();
+		await this.logRunFailure();
 		await this.pollAdminDms();
+	}
+
+	private async runFailure() {
+		const pi = await this.harness.pi();
+		return (await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))?.runFailure;
+	}
+
+	private async logRunFailure() {
+		const failure = await this.runFailure();
+		if (!failure || String(failure.taskId) === this.loggedRunFailure) return;
+		this.loggedRunFailure = String(failure.taskId);
+		console.error(`Run ended without an answer: ${failure.reason}`, failure.detail ?? "");
 	}
 
 	private async submit(
@@ -349,7 +390,7 @@ export class Wisp extends DurableObject<Env> {
 		await this.submit(buildTimelineCheckPrompt(posts), operationId, { kind: "wisp.timeline" });
 	}
 
-	private async post(operationId: string) {
+	private async post(operationId: string, scheduleId?: string) {
 		const recentJournal = await this.sql<{
 			topic: string;
 			content: string;
@@ -371,7 +412,7 @@ export class Wisp extends DurableObject<Env> {
 			operationId,
 			{ kind: "wisp.post" },
 		);
-		if (!operationId.startsWith("post:manual:")) await this.scheduleNextPost();
+		if (scheduleId) await this.ensurePostScheduled(scheduleId);
 	}
 
 	// --- Admin DMs ---
@@ -666,7 +707,8 @@ export class Wisp extends DurableObject<Env> {
 
 			const commit = event.commit;
 			const uri = commit ? `at://${event.did}/${commit.collection}/${commit.rkey}` : event.did;
-			await this.submit(prompt, `event:${uri}`, { kind: "wisp.event", data: { uri } });
+			const operationId = commit ? `event:${uri}` : `event:${event.did}:${event.time_us}`;
+			await this.submit(prompt, operationId, { kind: "wisp.event", data: { uri } });
 
 			if (commit?.collection === "app.bsky.feed.post") {
 				const reply = commit.record?.reply as { root?: { uri: string } } | undefined;

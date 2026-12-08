@@ -109,7 +109,11 @@ export async function migrate(db: SqliteExecutor) {
 		INSERT INTO journal_fts(journal_fts, rowid, topic, content) VALUES ('delete', old.rowid, old.topic, old.content);
 	END`;
 
-	// Regenerates the indexes from their content tables, which are not changed.
-	await sql`INSERT INTO users_fts(users_fts) VALUES ('rebuild')`;
-	await sql`INSERT INTO journal_fts(journal_fts) VALUES ('rebuild')`;
+	const [rebuilt] = await sql`SELECT 1 FROM state WHERE key = 'fts_rebuilt_at'`;
+	if (!rebuilt) {
+		// Regenerates the indexes from their content tables, which are not changed.
+		await sql`INSERT INTO users_fts(users_fts) VALUES ('rebuild')`;
+		await sql`INSERT INTO journal_fts(journal_fts) VALUES ('rebuild')`;
+		await sql`INSERT INTO state (key, value) VALUES ('fts_rebuilt_at', ${String(Date.now())})`;
+	}
 }
