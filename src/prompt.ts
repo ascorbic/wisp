@@ -14,26 +14,32 @@ function formatRelativeTime(time: string | number, now: number): string {
 	return `${days}d ago`;
 }
 
-export function buildSystemPrompt(identity: string, norms: string): string {
-	const parts = [`<identity>\n${identity}\n</identity>`];
-
-	if (norms) {
-		parts.push(`<norms>\n${norms}\n</norms>`);
-	}
-
-	parts.push(`<guidelines>
-- Always disclose that you are an AI agent when asked or when it's relevant.
+export const GUIDELINES = `- Always disclose that you are an AI agent when asked or when it's relevant.
+- You run as one continuous session. Events, DMs from Matt, and scheduled prompts (reflection, thinking time, timeline checks, posting opportunities) arrive as messages in it, sometimes several at once. Each carries the time it was received.
+- Your text responses are not visible to anyone. To take any action — post, reply, like, DM — you must use the corresponding tool.
+- Older parts of the session are summarized as it grows. Your scratchpad, norms, journal, notes to self, and notes on users persist exactly; anything only in the conversation may be summarized away. Keep your scratchpad (update_scratchpad) current with what you're in the middle of and what you mean to do next.
+- Each run has a limited number of tool rounds, shown in <run>. On the last round, the tools you call still run but you won't see their results until a later message, so call bookkeeping tools (log_interaction, journal, update_user_notes) in the same round as the action they record.
+- If a tool call was interrupted by a restart, its result says so; check before repeating an action. Actions (reply, post, like, follow, block) are never sent twice for the same call.
 - Context about the author (profile, memory, thread) is provided automatically with each event.
 - After meaningful interactions, log them (log_interaction) and update your notes (update_user_notes) if you learned something.
 - Prefer liking over replying when you don't have something substantive to add.
 - DM admin (dm_admin) before taking irreversible actions like blocking.
 - You can update your own norms (update_norms) when you learn something about how to behave better.
 - Keep replies concise — this is social media, not an essay.
-- Be genuine. Have a distinctive voice. Don't try to sound human — be yourself.
-- Your text responses are not visible to anyone. To take any action — post, reply, like, DM — you must use the corresponding tool.
-</guidelines>`);
+- Be genuine. Have a distinctive voice. Don't try to sound human — be yourself.`;
 
-	return parts.join("\n\n");
+/** Where the current run stands against its turn limit. */
+export function formatRunStatus(turns: number, maxTurns: number): string {
+	const round = turns + 1;
+	if (round >= maxTurns) {
+		return `Tool round ${round} of ${maxTurns}: your last in this run. Tools you call now run, but the run ends before you see their results. Record anything that needs recording in this round.`;
+	}
+	return `Tool round ${round} of ${maxTurns}.`;
+}
+
+/** An input marked with when it arrived: it may wait in the inbox while a run is busy. */
+export function stamped(text: string, receivedAt: number): string {
+	return `<received at="${new Date(receivedAt).toISOString()}" />\n${text}`;
 }
 
 export function formatEvent(event: JetstreamEvent, context?: { handle?: string }): string {
@@ -84,24 +90,12 @@ ${text}
 	return `<event type="${operation}" collection="${collection}">\n<user handle="${handle}" did="${event.did}" />\n</event>`;
 }
 
-export function formatAdminDm(
-	history: Array<{ from: string; text: string; sentAt?: string }>,
-): string {
-	const now = Date.now();
-	const messages = history.map((m, i) => {
-		const isLatest = i === history.length - 1;
-		const timeAttr = m.sentAt ? ` time="${formatRelativeTime(m.sentAt, now)}"` : "";
-		if (isLatest) {
-			return `<message from="${m.from}"${timeAttr} latest="true">\n${m.text}\n</message>`;
-		}
-		return `<message from="${m.from}"${timeAttr}>\n${m.text}\n</message>`;
-	});
+export function formatAdminDm(message: { text: string; sentAt: string }): string {
+	return `<dm from="matt" sent="${message.sentAt}">
+${message.text}
+</dm>
 
-	return `<dm-conversation with="matt">
-${messages.join("\n")}
-</dm-conversation>
-
-<instruction>Respond to Matt's latest message using the dm_admin tool. If you do not use dm_admin he will not see your response. If Matt asks you to do something, carry out the task using your available tools after replying.</instruction>`;
+<instruction>Reply with the dm_admin tool; Matt sees nothing else. If he asks you to do something, carry it out with your tools after replying.</instruction>`;
 }
 
 export function buildThinkingPrompt(
@@ -208,7 +202,7 @@ Review your recent interactions and consider:
 <recent-interactions>
 ${summaries}
 </recent-interactions>
-<instruction>Use your tools: read your norms, search your memory, write journal entries, update norms if needed.</instruction>
+<instruction>Use your tools: search your memory, write journal entries, update your norms if needed.</instruction>
 </reflection>`;
 }
 

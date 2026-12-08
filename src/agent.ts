@@ -1,79 +1,107 @@
-import { env } from "cloudflare:workers";
-import { DurableObject } from "cloudflare:workers";
-import { generateText, stepCountIs } from "ai";
-import { createAiGateway } from "ai-gateway-provider";
-import { createUnified } from "ai-gateway-provider/providers/unified";
-import { Client, CredentialManager, ok } from "@atcute/client";
-import type { Did, Nsid } from "@atcute/lexicons";
-import type {} from "@atcute/bluesky";
-import type {} from "@atcute/atproto";
-import { migrate } from "./schema.js";
-import { connectJetstream, type JetstreamEvent } from "./jetstream.js";
-import { memoryTools } from "./tools/memory.js";
-import { blueskyTools } from "./tools/bluesky.js";
-import { identityTools } from "./tools/identity.js";
-import {
-	buildSystemPrompt,
-	formatEvent,
-	formatContext,
-	formatAdminDm,
-	buildReflectionPrompt,
-	buildThinkingPrompt,
-	buildSpontaneousPostPrompt,
-	buildTimelineCheckPrompt,
-} from "./prompt.js";
+import { env, DurableObject } from "cloudflare:workers";
+import { ok } from "@atcute/client";
+import type { Did } from "@atcute/lexicons";
+import { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness, type HarnessSettings } from "@earendil-works/pi-durable";
+import { PiHarness } from "agents/harness/pi";
+import { Lifecycle } from "agents/lifecycle";
+import { createAI } from "agents/models/pi-ai";
+import { Scheduler } from "agents/schedules";
+import { bluesky } from "./bluesky.js";
 import { fetchEventContext } from "./context.js";
-import { calculateCost } from "./pricing.js";
-import { recordActivity, formatRecentActivity } from "./activity.js";
+import { getState, readSqlOn, setState, sqlOn } from "./db.js";
+import { wispExtension } from "./extension.js";
+import { connectJetstream, type JetstreamEvent } from "./jetstream.js";
+import {
+	buildReflectionPrompt,
+	buildSpontaneousPostPrompt,
+	buildThinkingPrompt,
+	buildTimelineCheckPrompt,
+	formatAdminDm,
+	formatContext,
+	formatEvent,
+	stamped,
+	type TimelinePost,
+} from "./prompt.js";
+import { migrate } from "./schema.js";
+import { listRecordsFromPds } from "./tools/bluesky.js";
 import SEED_IDENTITY from "./seed-identity.txt" with { type: "txt" };
 
-const REFLECTION_INTERVAL = 6 * 60 * 60 * 1_000; // 6 hours
-const THINKING_INTERVAL = 2 * 60 * 60 * 1_000; // 2 hours
-const POST_MIN_INTERVAL = 3 * 60 * 60 * 1_000; // 3 hours
-const POST_MAX_INTERVAL = 6 * 60 * 60 * 1_000; // 6 hours
-const TIMELINE_CHECK_INTERVAL = 90 * 60 * 1_000; // 90 minutes
-const CURSOR_PERSIST_INTERVAL = 30_000; // persist cursor every 30s
-const DM_POLL_INTERVAL = 60_000; // check admin DMs every 60s
+const TICK_INTERVAL_SECONDS = 60;
+const REFLECTION_INTERVAL_SECONDS = 6 * 60 * 60;
+const THINKING_INTERVAL_SECONDS = 2 * 60 * 60;
+const TIMELINE_CHECK_INTERVAL_SECONDS = 90 * 60;
+const POST_MIN_DELAY_SECONDS = 3 * 60 * 60;
+const POST_MAX_DELAY_SECONDS = 6 * 60 * 60;
+const CURSOR_PERSIST_INTERVAL = 30_000;
 
-const RATE_LIMIT_PER_DID_WINDOW = 10 * 60 * 1_000; // 10 minutes
+/** Tool rounds one run may take. */
+const MAX_TURNS = 24;
+/** Context size the session compacts at, whatever the model's window. */
+const CONTEXT_BUDGET_TOKENS = 150_000;
+const KEEP_RECENT_TOKENS = 50_000;
+
+const RATE_LIMIT_PER_DID_WINDOW = 10 * 60 * 1_000;
 const RATE_LIMIT_PER_DID_MAX = 10;
-const RATE_LIMIT_GLOBAL_WINDOW = 10 * 60 * 1_000; // 10 minutes
+const RATE_LIMIT_GLOBAL_WINDOW = 10 * 60 * 1_000;
 const RATE_LIMIT_GLOBAL_MAX = 30;
-const RATE_LIMIT_SWEEP_EVERY = 1_000; // sweep stale DIDs every N checks
+const RATE_LIMIT_SWEEP_EVERY = 1_000;
 
-interface TrackedThread {
-	rootUri: string;
-	lastActivity: number;
-}
-
-const credentialManager = new CredentialManager({
-	service: `https://${env.BSKY_PDS}`,
-});
-
-const rpc = new Client({ handler: credentialManager });
-
-const chatRpc = new Client({
-	handler: credentialManager,
-	proxy: {
-		did: "did:web:api.bsky.chat" as Did,
-		serviceId: "#bsky_chat",
-	},
-});
-
-const aigateway = createAiGateway({
-	accountId: env.CF_ACCOUNT_ID,
-	gateway: env.CF_AIG_GATEWAY_ID,
-	apiKey: env.CF_API_TOKEN,
-});
-
-const unified = createUnified();
+/** Keys Wisp kept in DO KV before its state moved to SQLite. They are copied, never removed. */
+const KV_STATE_KEYS = [
+	"identity",
+	"norms",
+	"jetstream_cursor",
+	"last_dm_check",
+	"blocks_backfilled_at",
+	"next_post_time",
+] as const;
 
 export class Wisp extends DurableObject<Env> {
+	private readonly db = new DurableObjectSqliteDatabase(this.ctx.storage);
+	private readonly sql = sqlOn(this.db);
+	private readonly readSql = readSqlOn(this.ctx.storage);
+	private readonly ai = createAI({ binding: this.env.AI, id: this.env.CF_AIG_GATEWAY_ID });
+	private readonly model = this.ai(this.env.MODEL);
+
+	private readonly harness = new PiHarness({
+		harness: ({ storage, context, instrument }) => {
+			const models = createModels();
+			models.setProvider(this.ai.provider);
+			const registry = createRegistry();
+			registry.install(wispExtension(this.db, bluesky));
+			return Harness.open(
+				storage,
+				instrument({
+					models,
+					registry,
+					settings: this.settings(),
+					onReport: (report) => console.error("Pi report:", report),
+				}),
+				context,
+			);
+		},
+		defaults: { model: this.model, maxTurns: MAX_TURNS },
+	});
+
+	private readonly scheduler = new Scheduler({
+		callbacks: {
+			tick: () => this.tick(),
+			reflect: () => this.reflect(`reflect:${this.slot(REFLECTION_INTERVAL_SECONDS)}`),
+			think: () => this.think(`think:${this.slot(THINKING_INTERVAL_SECONDS)}`),
+			checkTimeline: () =>
+				this.checkTimeline(`timeline:${this.slot(TIMELINE_CHECK_INTERVAL_SECONDS)}`),
+			post: (_payload: unknown, schedule: { id: string }) => this.post(`post:${schedule.id}`),
+		},
+	});
+
+	readonly lifecycle = Lifecycle.install(this).use(this.harness).use(this.scheduler);
+
+	private agentDid: Did | undefined;
 	private ws: WebSocket | null = null;
-	private agentDid!: string;
-	private lastCursorPersist = 0;
 	private cursor: number | undefined;
-	private initialized = false;
+	private lastCursorPersist = 0;
 	private eventsReceived = 0;
 	private eventsHandled = 0;
 	private connectedAt: number | undefined;
@@ -86,98 +114,137 @@ export class Wisp extends DurableObject<Env> {
 	private rateLimitDroppedGlobal = 0;
 	private rateLimitSweepCounter = 0;
 
-	/** Tagged template wrapper around ctx.storage.sql.exec. Values are bound as numbered parameters (?1, ?2, ...), never interpolated. */
-	sql<T = Record<string, string | number | boolean | null>>(
-		strings: TemplateStringsArray,
-		...values: (string | number | boolean | null)[]
-	): T[] {
-		const cursor = this.ctx.storage.sql.exec(
-			strings.reduce((q, s, i) => q + `?${i}` + s),
-			...values,
-		);
-		return [...cursor] as T[];
+	private settings(): HarnessSettings {
+		const contextWindow = "contextWindow" in this.model ? this.model.contextWindow : undefined;
+		return {
+			followUpMode: "all",
+			steeringMode: "all",
+			afterFailedRun: "continue",
+			compaction: {
+				keepRecentTokens: KEEP_RECENT_TOKENS,
+				...(contextWindow && {
+					modelOverrides: {
+						[`${this.model.provider}/${this.model.id}`]: {
+							reserveTokens: Math.max(16_384, contextWindow - CONTEXT_BUDGET_TOKENS),
+						},
+					},
+				}),
+			},
+		};
 	}
 
-	private async ensureInitialized() {
-		if (this.initialized) return;
-		this.initialized = true;
+	/** The current occurrence of an interval schedule, for an idempotent submission per occurrence. */
+	private slot(intervalSeconds: number): number {
+		return Math.floor(Date.now() / 1000 / intervalSeconds);
+	}
 
-		migrate(this.sql.bind(this));
+	async onStart() {
+		await migrate(this.db);
+		await this.importKvState();
 
-		const existingIdentity = await this.ctx.storage.get<string>("identity");
-		if (!existingIdentity) {
-			await this.ctx.storage.put("identity", SEED_IDENTITY);
+		const cursor = await getState(this.sql, "jetstream_cursor");
+		this.cursor = cursor ? Number(cursor) : undefined;
+
+		const model = `${this.model.provider}/${this.model.id}`;
+		if ((await getState(this.sql, "model")) !== model) {
+			await this.harness.session().setModel(this.model);
+			await setState(this.sql, "model", model);
 		}
 
-		const existingNorms = await this.ctx.storage.get<string>("norms");
-		if (existingNorms === undefined) {
-			await this.ctx.storage.put("norms", "");
+		if (await getState(this.sql, "started")) {
+			await this.ensureSchedules();
+			await this.connectJetstream();
 		}
-
-		this.cursor = (await this.ctx.storage.get<number>("jetstream_cursor")) ?? undefined;
-
-		await credentialManager.login({
-			identifier: env.BSKY_HANDLE,
-			password: env.BSKY_PASSWORD,
-		});
-		const session = await ok(rpc.get("com.atproto.server.getSession"));
-		this.agentDid = session.did;
 	}
 
-	// Public KV helpers (ctx.storage is protected)
-	async getKv<T>(key: string): Promise<T | undefined> {
-		return this.ctx.storage.get<T>(key);
+	/** Copy Wisp's state from DO KV into the SQLite `state` table, once per key. KV is left as it was. */
+	private async importKvState() {
+		for (const key of KV_STATE_KEYS) {
+			if ((await getState(this.sql, key)) !== undefined) continue;
+			const value = await this.ctx.storage.get<string | number>(key);
+			if (value !== undefined) await setState(this.sql, key, String(value));
+		}
+		if ((await getState(this.sql, "identity")) === undefined) {
+			await setState(this.sql, "identity", SEED_IDENTITY);
+		}
+		if ((await getState(this.sql, "last_post_at")) === undefined) {
+			const [lastPost] = await this.sql<{ created_at: number }>`SELECT created_at FROM activity_log
+				WHERE summary LIKE 'Posted:%' ORDER BY created_at DESC LIMIT 1`;
+			if (lastPost) await setState(this.sql, "last_post_at", String(lastPost.created_at));
+		}
+		// Wisp was running before its state moved: it ran from its alarm, without a flag.
+		if (
+			(await getState(this.sql, "started")) === undefined &&
+			(await getState(this.sql, "jetstream_cursor")) !== undefined
+		) {
+			await setState(this.sql, "started", "1");
+		}
 	}
 
-	async putKv(key: string, value: unknown): Promise<void> {
-		await this.ctx.storage.put(key, value);
+	private async ensureSchedules() {
+		await this.scheduler.every(TICK_INTERVAL_SECONDS, "tick");
+		await this.scheduler.every(REFLECTION_INTERVAL_SECONDS, "reflect");
+		await this.scheduler.every(THINKING_INTERVAL_SECONDS, "think");
+		await this.scheduler.every(TIMELINE_CHECK_INTERVAL_SECONDS, "checkTimeline");
+		const schedules = await this.scheduler.list();
+		if (!schedules.some((schedule) => schedule.callback === "post")) {
+			const nextPostTime = Number(await getState(this.sql, "next_post_time"));
+			await this.scheduleNextPost(nextPostTime > Date.now() ? new Date(nextPostTime) : undefined);
+		}
 	}
 
-	async fetch(request: Request): Promise<Response> {
-		await this.ensureInitialized();
+	private async scheduleNextPost(at?: Date) {
+		const delay =
+			POST_MIN_DELAY_SECONDS + Math.random() * (POST_MAX_DELAY_SECONDS - POST_MIN_DELAY_SECONDS);
+		const when = at ?? new Date(Date.now() + delay * 1000);
+		await this.scheduler.set(when, "post");
+		console.log(`Next spontaneous post scheduled for ${when.toISOString()}`);
+	}
+
+	async onRequest(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 
 		if (url.pathname === "/start") {
 			await this.backfillBlocks();
-			this.connectJetstream();
-			this.scheduleNextAlarm();
+			await setState(this.sql, "started", "1");
+			await this.ensureSchedules();
+			await this.connectJetstream();
 			return new Response("Started");
 		}
 
 		if (url.pathname === "/status") {
-			const userCount = this.sql<{
-				count: number;
-			}>`SELECT COUNT(*) as count FROM users`;
-			const interactionCount = this.sql<{
-				count: number;
-			}>`SELECT COUNT(*) as count FROM interactions`;
-			const journalCount = this.sql<{
-				count: number;
-			}>`SELECT COUNT(*) as count FROM journal`;
-			const identity = await this.ctx.storage.get<string>("identity");
-			const norms = await this.ctx.storage.get<string>("norms");
-
-			const cursorAge = this.cursor
-				? Math.round((Date.now() * 1000 - this.cursor) / 1_000_000)
-				: undefined;
+			const [{ users }] = await this.sql<{ users: number }>`SELECT COUNT(*) AS users FROM users`;
+			const [{ interactions }] = await this.sql<{
+				interactions: number;
+			}>`SELECT COUNT(*) AS interactions FROM interactions`;
+			const [{ journal }] = await this.sql<{
+				journal: number;
+			}>`SELECT COUNT(*) AS journal FROM journal`;
+			const identity = await getState(this.sql, "identity");
+			const norms = await getState(this.sql, "norms");
+			const scratchpad = await getState(this.sql, "scratchpad");
+			const session = this.harness.session();
 
 			return Response.json({
 				did: this.agentDid,
+				model: `${this.model.provider}/${this.model.id}`,
+				session: {
+					busy: await session.busy(),
+					pending: await this.harness.pending(),
+				},
 				jetstream: {
 					connected: this.ws?.readyState === WebSocket.OPEN,
 					connectedFor: this.connectedAt
 						? Math.round((Date.now() - this.connectedAt) / 1000)
 						: undefined,
-					cursorAge,
+					cursorAge: this.cursor
+						? Math.round((Date.now() * 1000 - this.cursor) / 1_000_000)
+						: undefined,
 					eventsReceived: this.eventsReceived,
 					eventsHandled: this.eventsHandled,
 					eventsPerSecond: Math.round(this.getEps() * 100) / 100,
 				},
-				stats: {
-					users: userCount[0]?.count ?? 0,
-					interactions: interactionCount[0]?.count ?? 0,
-					journal: journalCount[0]?.count ?? 0,
-				},
+				stats: { users, interactions, journal },
 				rateLimit: {
 					trackedDids: this.perDidEventTs.size,
 					recentEvents: this.globalEventTs.length,
@@ -186,85 +253,182 @@ export class Wisp extends DurableObject<Env> {
 				},
 				identity: identity?.slice(0, 200) + "...",
 				normsLength: norms?.length ?? 0,
+				scratchpadLength: scratchpad?.length ?? 0,
 			});
 		}
 
 		if (url.pathname === "/post" && request.method === "POST") {
-			await this.runSpontaneousPost();
-			return new Response("Spontaneous post complete");
+			await this.post(`post:manual:${Date.now()}`);
+			return new Response("Spontaneous post submitted");
 		}
 
 		if (url.pathname === "/timeline" && request.method === "POST") {
-			await this.runTimelineCheck();
-			return new Response("Timeline check complete");
+			await this.checkTimeline(`timeline:manual:${Date.now()}`);
+			return new Response("Timeline check submitted");
 		}
 
 		if (url.pathname === "/reflect" && request.method === "POST") {
-			await this.runReflection();
-			return new Response("Reflection complete");
+			await this.reflect(`reflect:manual:${Date.now()}`);
+			return new Response("Reflection submitted");
 		}
 
 		if (url.pathname === "/event" && request.method === "POST") {
 			const event = (await request.json()) as JetstreamEvent;
 			await this.handleEvent(event);
-			return new Response("Processed");
+			return new Response("Submitted");
 		}
 
 		return new Response("Not found", { status: 404 });
 	}
 
-	// --- Alarm ---
+	// --- Scheduled work ---
 
-	async alarm() {
-		await this.ensureInitialized();
-
-		// Reconnect if needed
+	private async tick() {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-			this.connectJetstream();
+			await this.connectJetstream();
 		}
-
-		// Poll admin DMs
 		await this.pollAdminDms();
-
-		// Check if reflection is due
-		const lastReflection = (await this.ctx.storage.get<number>("last_reflection")) ?? 0;
-		if (Date.now() - lastReflection > REFLECTION_INTERVAL) {
-			await this.ctx.storage.put("last_reflection", Date.now());
-			await this.runReflection();
-		}
-
-		// Check if thinking time is due
-		const lastThinking = (await this.ctx.storage.get<number>("last_thinking")) ?? 0;
-		if (Date.now() - lastThinking > THINKING_INTERVAL) {
-			await this.runThinkingTime();
-		}
-
-		// Check if timeline check is due
-		const lastTimelineCheck = (await this.ctx.storage.get<number>("last_timeline_check")) ?? 0;
-		if (Date.now() - lastTimelineCheck > TIMELINE_CHECK_INTERVAL) {
-			await this.ctx.storage.put("last_timeline_check", Date.now());
-			await this.runTimelineCheck();
-		}
-
-		// Check if spontaneous post is due
-		const nextPostTime = await this.ctx.storage.get<number>("next_post_time");
-		if (!nextPostTime) {
-			await this.scheduleNextPost();
-		} else if (Date.now() >= nextPostTime) {
-			await this.runSpontaneousPost();
-			await this.scheduleNextPost();
-		}
-
-		this.scheduleNextAlarm();
 	}
 
-	private scheduleNextAlarm() {
-		this.ctx.storage.setAlarm(Date.now() + DM_POLL_INTERVAL);
+	private async submit(
+		text: string,
+		operationId: string,
+		entry: { kind: string; data?: Record<string, string> },
+		whenBusy: "followUp" | "steer" = "followUp",
+	) {
+		const receipt = await this.harness.submit(stamped(text, Date.now()), {
+			operationId,
+			entry,
+			whenBusy,
+		});
+		if (receipt.accepted) console.log(`Submitted ${operationId}`);
+	}
+
+	private async reflect(operationId: string) {
+		const since = Date.now() - REFLECTION_INTERVAL_SECONDS * 1000;
+		const recentInteractions = await this.sql<{
+			summary: string;
+			type: string;
+			created_at: number;
+		}>`SELECT summary, type, created_at FROM interactions WHERE created_at > ${since} ORDER BY created_at DESC LIMIT 50`;
+		await this.submit(buildReflectionPrompt(recentInteractions), operationId, {
+			kind: "wisp.reflection",
+		});
+	}
+
+	private async think(operationId: string) {
+		const notes = await this.sql<{
+			id: number;
+			topic: string;
+			content: string;
+		}>`SELECT id, topic, content FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
+		if (notes.length === 0) return;
+		await this.submit(buildThinkingPrompt(notes), operationId, { kind: "wisp.thinking" });
+	}
+
+	private async checkTimeline(operationId: string) {
+		const { rpc } = await bluesky();
+		const result = await ok(rpc.get("app.bsky.feed.getTimeline", { params: { limit: 30 } }));
+		const posts = result.feed.map((item): TimelinePost => {
+			const p = item.post;
+			const record = p.record as { text?: string; createdAt?: string };
+			const reason = item.reason as { $type?: string; by?: { handle: string } } | undefined;
+			return {
+				uri: p.uri,
+				cid: p.cid,
+				author: { did: p.author.did, handle: p.author.handle, displayName: p.author.displayName },
+				text: record.text,
+				likeCount: p.likeCount,
+				replyCount: p.replyCount,
+				repostCount: p.repostCount,
+				indexedAt: record.createdAt,
+				repostedBy:
+					reason?.$type === "app.bsky.feed.defs#reasonRepost" ? reason.by?.handle : undefined,
+			};
+		});
+		await this.submit(buildTimelineCheckPrompt(posts), operationId, { kind: "wisp.timeline" });
+	}
+
+	private async post(operationId: string) {
+		const recentJournal = await this.sql<{
+			topic: string;
+			content: string;
+			created_at: number;
+		}>`SELECT topic, content, created_at FROM journal ORDER BY created_at DESC LIMIT 10`;
+		const recentInteractions = await this.sql<{
+			summary: string;
+			type: string;
+			created_at: number;
+		}>`SELECT summary, type, created_at FROM interactions ORDER BY created_at DESC LIMIT 10`;
+		const lastPostAt = await getState(this.sql, "last_post_at");
+
+		await this.submit(
+			buildSpontaneousPostPrompt(
+				recentJournal,
+				recentInteractions,
+				lastPostAt ? Number(lastPostAt) : undefined,
+			),
+			operationId,
+			{ kind: "wisp.post" },
+		);
+		if (!operationId.startsWith("post:manual:")) await this.scheduleNextPost();
+	}
+
+	// --- Admin DMs ---
+
+	private async pollAdminDms() {
+		try {
+			const { chatRpc } = await bluesky();
+			const convo = await ok(
+				chatRpc.get("chat.bsky.convo.getConvoForMembers", {
+					params: { members: [env.ADMIN_DID as Did] },
+				}),
+			);
+			const lastChecked = await getState(this.sql, "last_dm_check");
+			const { messages } = await ok(
+				chatRpc.get("chat.bsky.convo.getMessages", {
+					params: { convoId: convo.convo.id, limit: 10 },
+				}),
+			);
+
+			const unread = messages
+				.filter(
+					(m): m is Extract<typeof m, { $type: "chat.bsky.convo.defs#messageView" }> =>
+						m.$type === "chat.bsky.convo.defs#messageView" &&
+						m.sender.did === env.ADMIN_DID &&
+						(!lastChecked || m.sentAt > lastChecked),
+				)
+				.reverse();
+
+			for (const message of unread) {
+				await this.submit(
+					formatAdminDm({ text: message.text, sentAt: message.sentAt }),
+					`dm:${message.id}`,
+					{ kind: "wisp.dm", data: { id: message.id } },
+					"steer",
+				);
+			}
+
+			const latest = messages[0];
+			if (latest?.$type === "chat.bsky.convo.defs#messageView" && unread.length > 0) {
+				await setState(this.sql, "last_dm_check", latest.sentAt);
+			}
+		} catch (err) {
+			console.error("DM poll error:", err);
+		}
 	}
 
 	// --- Jetstream ---
 
-	private connectJetstream() {
+	private async connectJetstream() {
+		if (this.ws?.readyState === WebSocket.OPEN) return;
+
+		try {
+			this.agentDid = (await bluesky()).did;
+		} catch (err) {
+			console.error("Bluesky login failed; Jetstream not connected:", err);
+			return;
+		}
 		if (this.ws?.readyState === WebSocket.OPEN) return;
 
 		this.connectedAt = Date.now();
@@ -282,9 +446,8 @@ export class Wisp extends DurableObject<Env> {
 				this.cursor = event.time_us;
 				this.eventsReceived++;
 				this.tickEps();
-				this.maybePersistCursor();
-
-				this.recordBlockEvent(event);
+				await this.maybePersistCursor();
+				await this.recordBlockEvent(event);
 
 				if (this.isRelevantEvent(event)) {
 					if (this.shouldRateLimit(event.did)) {
@@ -302,32 +465,30 @@ export class Wisp extends DurableObject<Env> {
 		});
 	}
 
-	private async backfillBlocks() {
-		const done = await this.ctx.storage.get<number>("blocks_backfilled_at");
-		if (done) return;
+	private async maybePersistCursor() {
+		const now = Date.now();
+		if (now - this.lastCursorPersist <= CURSOR_PERSIST_INTERVAL || !this.cursor) return;
+		this.lastCursorPersist = now;
+		await setState(this.sql, "jetstream_cursor", String(this.cursor));
+	}
 
+	private async backfillBlocks() {
+		if (await getState(this.sql, "blocks_backfilled_at")) return;
+
+		const { did } = await bluesky();
 		console.log("Backfilling blocks…");
 		let outgoing = 0;
 		let incoming = 0;
 
 		let cursor: string | undefined;
 		do {
-			const res = await ok(
-				rpc.get("com.atproto.repo.listRecords", {
-					params: {
-						repo: this.agentDid as Did,
-						collection: "app.bsky.graph.block" as Nsid,
-						limit: 100,
-						cursor,
-					},
-				}),
-			);
+			const res = await listRecordsFromPds(did, "app.bsky.graph.block", { limit: 100, cursor });
 			for (const rec of res.records) {
 				const subject = (rec.value as { subject?: string } | undefined)?.subject;
 				const rkey = rec.uri.split("/").pop();
 				if (!subject || !rkey) continue;
-				this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
-					VALUES (${this.agentDid}, ${subject}, ${rkey}, ${Date.now()})`;
+				await this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
+					VALUES (${did}, ${subject}, ${rkey}, ${Date.now()})`;
 				outgoing++;
 			}
 			cursor = res.cursor;
@@ -338,7 +499,7 @@ export class Wisp extends DurableObject<Env> {
 			const url = new URL(
 				"https://constellation.microcosm.blue/xrpc/blue.microcosm.links.getBacklinks",
 			);
-			url.searchParams.set("subject", this.agentDid);
+			url.searchParams.set("subject", did);
 			url.searchParams.set("source", "app.bsky.graph.block:subject");
 			url.searchParams.set("limit", "100");
 			if (conCursor) url.searchParams.set("cursor", conCursor);
@@ -352,18 +513,18 @@ export class Wisp extends DurableObject<Env> {
 				cursor?: string;
 			};
 			for (const r of data.records ?? []) {
-				this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
-					VALUES (${r.did}, ${this.agentDid}, ${r.rkey}, ${Date.now()})`;
+				await this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
+					VALUES (${r.did}, ${did}, ${r.rkey}, ${Date.now()})`;
 				incoming++;
 			}
 			conCursor = data.cursor;
 		} while (conCursor);
 
-		await this.ctx.storage.put("blocks_backfilled_at", Date.now());
+		await setState(this.sql, "blocks_backfilled_at", String(Date.now()));
 		console.log(`Backfilled ${outgoing} outgoing, ${incoming} incoming blocks`);
 	}
 
-	private recordBlockEvent(event: JetstreamEvent) {
+	private async recordBlockEvent(event: JetstreamEvent) {
 		if (event.kind !== "commit" || !event.commit) return;
 		if (event.commit.collection !== "app.bsky.graph.block") return;
 
@@ -374,10 +535,10 @@ export class Wisp extends DurableObject<Env> {
 			const subject = (record as { subject?: string } | undefined)?.subject;
 			if (!subject) return;
 			if (blocker !== this.agentDid && subject !== this.agentDid) return;
-			this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
+			await this.sql`INSERT OR REPLACE INTO blocks (blocker_did, subject_did, rkey, created_at)
 				VALUES (${blocker}, ${subject}, ${rkey}, ${Date.now()})`;
 		} else if (operation === "delete") {
-			this.sql`DELETE FROM blocks WHERE blocker_did = ${blocker} AND rkey = ${rkey}`;
+			await this.sql`DELETE FROM blocks WHERE blocker_did = ${blocker} AND rkey = ${rkey}`;
 		}
 	}
 
@@ -422,9 +583,9 @@ export class Wisp extends DurableObject<Env> {
 
 	private isBlocked(did: string): boolean {
 		if (did === this.agentDid) return false;
-		const rows = this.sql<{ n: number }>`SELECT 1 AS n FROM blocks
-			WHERE (blocker_did = ${this.agentDid} AND subject_did = ${did})
-			   OR (blocker_did = ${did} AND subject_did = ${this.agentDid})
+		const rows = this.readSql<{ n: number }>`SELECT 1 AS n FROM blocks
+			WHERE (blocker_did = ${this.agentDid ?? null} AND subject_did = ${did})
+			   OR (blocker_did = ${did} AND subject_did = ${this.agentDid ?? null})
 			LIMIT 1`;
 		return rows.length > 0;
 	}
@@ -474,7 +635,7 @@ export class Wisp extends DurableObject<Env> {
 				const rootUri = reply.root?.uri;
 				if (rootUri) {
 					const tracked = this
-						.sql<TrackedThread>`SELECT rootUri FROM tracked_threads WHERE rootUri = ${rootUri}`;
+						.readSql`SELECT rootUri FROM tracked_threads WHERE rootUri = ${rootUri}`;
 					if (tracked.length > 0) return true;
 				}
 			}
@@ -489,14 +650,12 @@ export class Wisp extends DurableObject<Env> {
 
 	private async handleEvent(event: JetstreamEvent) {
 		try {
-			const ctx = await fetchEventContext(event, {
-				rpc,
-				sql: this.sql.bind(this),
-			});
+			const { rpc } = await bluesky();
+			const ctx = await fetchEventContext(event, { rpc, sql: this.sql });
 
 			const handle = ctx.authorProfile?.handle;
 			if (handle) {
-				this.sql`INSERT INTO users (did, handle, first_seen, last_seen, interaction_count)
+				await this.sql`INSERT INTO users (did, handle, first_seen, last_seen, interaction_count)
 					VALUES (${event.did}, ${handle}, ${Date.now()}, ${Date.now()}, 0)
 					ON CONFLICT(did) DO UPDATE SET handle = ${handle}, last_seen = ${Date.now()}`;
 			}
@@ -504,18 +663,16 @@ export class Wisp extends DurableObject<Env> {
 			const eventPrompt = formatEvent(event, { handle });
 			const contextPrompt = formatContext(ctx);
 			const prompt = contextPrompt ? `${eventPrompt}\n\n${contextPrompt}` : eventPrompt;
-			if (contextPrompt) {
-				console.log("Event context:", contextPrompt);
-			}
-			await this.runEventLoop(prompt);
 
-			if (event.kind === "commit" && event.commit?.collection === "app.bsky.feed.post") {
-				const reply = (event.commit.record as Record<string, unknown>)?.reply as
-					| { root?: { uri: string } }
-					| undefined;
+			const commit = event.commit;
+			const uri = commit ? `at://${event.did}/${commit.collection}/${commit.rkey}` : event.did;
+			await this.submit(prompt, `event:${uri}`, { kind: "wisp.event", data: { uri } });
+
+			if (commit?.collection === "app.bsky.feed.post") {
+				const reply = commit.record?.reply as { root?: { uri: string } } | undefined;
 				const rootUri = reply?.root?.uri;
 				if (rootUri) {
-					this.sql`INSERT INTO tracked_threads (rootUri, lastActivity)
+					await this.sql`INSERT INTO tracked_threads (rootUri, lastActivity)
 						VALUES (${rootUri}, ${Date.now()})
 						ON CONFLICT(rootUri) DO UPDATE SET lastActivity = ${Date.now()}`;
 				}
@@ -523,316 +680,6 @@ export class Wisp extends DurableObject<Env> {
 		} catch (err) {
 			console.error("Error handling event:", err);
 		}
-	}
-
-	// --- Tool loop ---
-
-	private async runToolLoop(prompt: string) {
-		const identity = (await this.ctx.storage.get<string>("identity")) ?? SEED_IDENTITY;
-		const norms = (await this.ctx.storage.get<string>("norms")) ?? "";
-		const system = buildSystemPrompt(identity, norms);
-
-		const tools = {
-			...memoryTools(this),
-			...blueskyTools({
-				rpc,
-				chatRpc,
-				did: this.agentDid,
-			}),
-			...identityTools(this),
-		};
-
-		const recentActivity = formatRecentActivity(this.sql.bind(this));
-		const fullPrompt = recentActivity ? `${recentActivity}\n\n${prompt}` : prompt;
-
-		try {
-			console.log("Tool loop start:", prompt.slice(0, 200));
-
-			let result = await generateText({
-				model: aigateway(unified(env.MODEL)),
-				system,
-				prompt: fullPrompt,
-				tools,
-				stopWhen: stepCountIs(8),
-			});
-
-			// If the model returned text but made no tool calls, nudge it once
-			const madeToolCalls = result.steps.some((s) => s.toolCalls.length > 0);
-			if (!madeToolCalls && result.text) {
-				console.log("No tool calls made, retrying with nudge");
-				const nudge = `${fullPrompt}\n\n<previous-response>\n${result.text}\n</previous-response>\n\n<reminder>Your previous response was text only. Text responses are not visible to anyone — you must use tools to take actions (post, reply, like, DM, journal, etc.). If you intended to do something, use the appropriate tool now. If you genuinely have nothing to do, that's fine too.</reminder>`;
-				result = await generateText({
-					model: aigateway(unified(env.MODEL)),
-					system,
-					prompt: nudge,
-					tools,
-					stopWhen: stepCountIs(8),
-				});
-			}
-
-			for (const step of result.steps) {
-				for (const call of step.toolCalls) {
-					console.log(
-						`Tool call: ${call.toolName}(${JSON.stringify("args" in call ? call.args : {})})`,
-					);
-				}
-				for (const toolResult of step.toolResults) {
-					const output = JSON.stringify("result" in toolResult ? toolResult.result : {});
-					console.log(`Tool result: ${toolResult.toolName} → ${output.slice(0, 500)}`);
-				}
-				if (step.text) {
-					console.log("Step text:", step.text.slice(0, 500));
-				}
-			}
-
-			recordActivity(this.sql.bind(this), result.steps);
-
-			const cost = calculateCost(env.MODEL, result.usage);
-			console.log(
-				`Tool loop done: ${result.steps.length} steps, ${result.usage.inputTokens ?? 0}in/${result.usage.outputTokens ?? 0}out${cost ? ` · $${cost.total.toFixed(4)} (in: $${cost.input.toFixed(4)}, out: $${cost.output.toFixed(4)})` : ""}`,
-			);
-		} catch (err) {
-			console.error("Tool loop error:", err);
-		}
-	}
-
-	// --- Event loop (pre-fetched context, curated tools) ---
-
-	private async runEventLoop(prompt: string) {
-		const identity = (await this.ctx.storage.get<string>("identity")) ?? SEED_IDENTITY;
-		const norms = (await this.ctx.storage.get<string>("norms")) ?? "";
-		const system = buildSystemPrompt(identity, norms);
-
-		// Exclude tools that are pre-fetched or already in the system prompt
-		const {
-			get_user: _getUser,
-			search_memory: _searchMemory,
-			query_users: _queryUsers,
-			get_notes_to_self: _getNotes,
-			...eventMemoryTools
-		} = memoryTools(this);
-
-		const {
-			get_thread: _getThread,
-			get_profile: _getProfile,
-			...eventBlueskyTools
-		} = blueskyTools({ rpc, chatRpc, did: this.agentDid });
-
-		const {
-			read_identity: _readIdentity,
-			read_norms: _readNorms,
-			...eventIdentityTools
-		} = identityTools(this);
-
-		const tools = {
-			...eventMemoryTools,
-			...eventBlueskyTools,
-			...eventIdentityTools,
-		};
-
-		const recentActivity = formatRecentActivity(this.sql.bind(this));
-		const fullPrompt = recentActivity ? `${recentActivity}\n\n${prompt}` : prompt;
-
-		try {
-			console.log("Event loop start:", prompt.slice(0, 200));
-
-			const result = await generateText({
-				model: aigateway(unified(env.MODEL)),
-				system,
-				prompt: fullPrompt,
-				tools,
-				stopWhen: stepCountIs(8),
-			});
-
-			for (const step of result.steps) {
-				for (const call of step.toolCalls) {
-					console.log(
-						`Tool call: ${call.toolName}(${JSON.stringify("args" in call ? call.args : {})})`,
-					);
-				}
-				for (const toolResult of step.toolResults) {
-					const output = JSON.stringify("result" in toolResult ? toolResult.result : {});
-					console.log(`Tool result: ${toolResult.toolName} → ${output.slice(0, 500)}`);
-				}
-				if (step.text) {
-					console.log("Step text:", step.text.slice(0, 500));
-				}
-			}
-
-			recordActivity(this.sql.bind(this), result.steps);
-
-			const cost = calculateCost(env.MODEL, result.usage);
-			console.log(
-				`Event loop done: ${result.steps.length} steps, ${result.usage.inputTokens ?? 0}in/${result.usage.outputTokens ?? 0}out${cost ? ` · $${cost.total.toFixed(4)} (in: $${cost.input.toFixed(4)}, out: $${cost.output.toFixed(4)})` : ""}`,
-			);
-		} catch (err) {
-			console.error("Event loop error:", err);
-		}
-	}
-
-	// --- Admin DM polling ---
-
-	private async pollAdminDms() {
-		try {
-			const convo = await ok(
-				chatRpc.get("chat.bsky.convo.getConvoForMembers", {
-					params: { members: [env.ADMIN_DID as Did] },
-				}),
-			);
-
-			const lastChecked = (await this.ctx.storage.get<string>("last_dm_check")) ?? undefined;
-
-			const messages = await ok(
-				chatRpc.get("chat.bsky.convo.getMessages", {
-					params: {
-						convoId: convo.convo.id,
-						limit: 10,
-					},
-				}),
-			);
-
-			const hasUnread = messages.messages.some((msg) => {
-				if (msg.$type !== "chat.bsky.convo.defs#messageView") return false;
-				if (msg.sender.did !== env.ADMIN_DID) return false;
-				if (lastChecked && msg.sentAt <= lastChecked) return false;
-				return true;
-			});
-
-			if (hasUnread) {
-				const history = messages.messages
-					.filter(
-						(m): m is typeof m & { text: string } => m.$type === "chat.bsky.convo.defs#messageView",
-					)
-					.reverse()
-					.map((m) => ({
-						from: m.sender.did === this.agentDid ? "wisp" : "matt",
-						text: m.text,
-						sentAt: m.sentAt,
-					}));
-
-				const prompt = formatAdminDm(history);
-				await this.runToolLoop(prompt);
-
-				const latest = messages.messages[0];
-				if (latest.$type === "chat.bsky.convo.defs#messageView") {
-					await this.ctx.storage.put("last_dm_check", latest.sentAt);
-				}
-			}
-		} catch (err) {
-			console.error("DM poll error:", err);
-		}
-	}
-
-	// --- Reflection ---
-
-	private async runReflection() {
-		const since = Date.now() - REFLECTION_INTERVAL;
-		const recentInteractions = this.sql<{
-			summary: string;
-			type: string;
-			created_at: number;
-		}>`SELECT summary, type, created_at FROM interactions WHERE created_at > ${since} ORDER BY created_at DESC LIMIT 50`;
-
-		const prompt = buildReflectionPrompt(recentInteractions);
-		await this.runToolLoop(prompt);
-	}
-
-	private async runThinkingTime() {
-		const notes = this.sql<{
-			id: number;
-			topic: string;
-			content: string;
-		}>`SELECT id, topic, content FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
-
-		if (notes.length === 0) return;
-
-		await this.ctx.storage.put("last_thinking", Date.now());
-		const prompt = buildThinkingPrompt(notes);
-		await this.runToolLoop(prompt);
-	}
-
-	// --- Timeline check ---
-
-	private async runTimelineCheck() {
-		try {
-			const result = await ok(
-				rpc.get("app.bsky.feed.getTimeline", {
-					params: { limit: 30 },
-				}),
-			);
-			const posts = result.feed.map((item) => {
-				const p = item.post;
-				const record = p.record as { text?: string; createdAt?: string };
-				const post: {
-					uri: string;
-					cid: string;
-					author: { did: string; handle: string; displayName?: string };
-					text?: string;
-					likeCount?: number;
-					replyCount?: number;
-					repostCount?: number;
-					repostedBy?: string;
-					indexedAt?: string;
-				} = {
-					uri: p.uri,
-					cid: p.cid,
-					author: {
-						did: p.author.did,
-						handle: p.author.handle,
-						displayName: p.author.displayName,
-					},
-					text: record.text,
-					likeCount: p.likeCount,
-					replyCount: p.replyCount,
-					repostCount: p.repostCount,
-					indexedAt: record.createdAt,
-				};
-				const reason = item.reason as { $type?: string; by?: { handle: string } } | undefined;
-				if (reason?.$type === "app.bsky.feed.defs#reasonRepost" && reason.by) {
-					post.repostedBy = reason.by.handle;
-				}
-				return post;
-			});
-			const prompt = buildTimelineCheckPrompt(posts);
-			await this.runToolLoop(prompt);
-		} catch (err) {
-			console.error("Timeline check error:", err);
-		}
-	}
-
-	// --- Spontaneous posting ---
-
-	private async runSpontaneousPost() {
-		const recentJournal = this.sql<{
-			topic: string;
-			content: string;
-			created_at: number;
-		}>`SELECT topic, content, created_at FROM journal ORDER BY created_at DESC LIMIT 10`;
-
-		const recentInteractions = this.sql<{
-			summary: string;
-			type: string;
-			created_at: number;
-		}>`SELECT summary, type, created_at FROM interactions ORDER BY created_at DESC LIMIT 10`;
-
-		const lastPost = this.sql<{ created_at: number }>`
-			SELECT created_at FROM activity_log
-			WHERE summary LIKE 'Posted:%'
-			ORDER BY created_at DESC LIMIT 1`;
-
-		const prompt = buildSpontaneousPostPrompt(
-			recentJournal,
-			recentInteractions,
-			lastPost[0]?.created_at,
-		);
-		await this.runToolLoop(prompt);
-	}
-
-	private async scheduleNextPost() {
-		const delay = POST_MIN_INTERVAL + Math.random() * (POST_MAX_INTERVAL - POST_MIN_INTERVAL);
-		const nextTime = Date.now() + delay;
-		await this.ctx.storage.put("next_post_time", nextTime);
-		console.log(`Next spontaneous post scheduled for ${new Date(nextTime).toISOString()}`);
 	}
 
 	// --- EPS tracking ---
@@ -857,17 +704,5 @@ export class Wisp extends DurableObject<Env> {
 		const elapsed = (now - this.epsWindowStart) / 1000;
 		if (elapsed < 5) return this.epsPrevRate;
 		return this.epsWindowCount / elapsed;
-	}
-
-	// --- Cursor persistence ---
-
-	private maybePersistCursor() {
-		const now = Date.now();
-		if (now - this.lastCursorPersist > CURSOR_PERSIST_INTERVAL) {
-			this.lastCursorPersist = now;
-			if (this.cursor) {
-				this.ctx.storage.put("jetstream_cursor", this.cursor);
-			}
-		}
 	}
 }

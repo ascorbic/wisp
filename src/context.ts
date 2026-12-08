@@ -1,12 +1,8 @@
 import { ok } from "@atcute/client";
 import type { Client } from "@atcute/client";
-import type { Did } from "@atcute/lexicons";
+import type { Did, ResourceUri } from "@atcute/lexicons";
+import type { Sql } from "./db.js";
 import type { JetstreamEvent } from "./jetstream.js";
-
-type SqlFn = <T = Record<string, string | number | boolean | null>>(
-	strings: TemplateStringsArray,
-	...values: (string | number | boolean | null)[]
-) => T[];
 
 export interface AuthorProfile {
 	did: string;
@@ -73,8 +69,8 @@ async function fetchProfile(rpc: Client, did: string): Promise<AuthorProfile | u
 	}
 }
 
-function fetchUserMemory(sql: SqlFn, did: string): EventContext["userMemory"] {
-	const [user] = sql<{
+async function fetchUserMemory(sql: Sql, did: string): Promise<EventContext["userMemory"]> {
+	const [user] = await sql<{
 		did: string;
 		handle: string | null;
 		profile: string | null;
@@ -82,7 +78,7 @@ function fetchUserMemory(sql: SqlFn, did: string): EventContext["userMemory"] {
 		interaction_count: number;
 	}>`SELECT did, handle, profile, tier, interaction_count FROM users WHERE did = ${did}`;
 	if (!user) return { found: false };
-	const recentInteractions = sql<{
+	const recentInteractions = await sql<{
 		direction: string;
 		type: string;
 		summary: string | null;
@@ -95,7 +91,7 @@ async function fetchThread(rpc: Client, uri: string): Promise<unknown> {
 	try {
 		const result = await ok(
 			rpc.get("app.bsky.feed.getPostThread", {
-				params: { uri: uri as any, depth: 6 },
+				params: { uri: uri as ResourceUri, depth: 6 },
 			}),
 		);
 		return result.thread;
@@ -104,16 +100,16 @@ async function fetchThread(rpc: Client, uri: string): Promise<unknown> {
 	}
 }
 
-function searchMemory(sql: SqlFn, text: string): EventContext["memorySearch"] {
+async function searchMemory(sql: Sql, text: string): Promise<EventContext["memorySearch"]> {
 	const query = text.replace(/[^\w\s]/g, " ").trim();
 	if (!query) return { users: [], journal: [] };
 	try {
-		const users = sql<{
+		const users = await sql<{
 			did: string;
 			handle: string | null;
 			profile: string | null;
 		}>`SELECT u.did, u.handle, u.profile FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${query} LIMIT 5`;
-		const journal = sql<{
+		const journal = await sql<{
 			topic: string;
 			content: string;
 			created_at: number;
@@ -126,7 +122,7 @@ function searchMemory(sql: SqlFn, text: string): EventContext["memorySearch"] {
 
 export async function fetchEventContext(
 	event: JetstreamEvent,
-	deps: { rpc: Client; sql: SqlFn },
+	deps: { rpc: Client; sql: Sql },
 ): Promise<EventContext> {
 	if (event.kind !== "commit" || !event.commit) return {};
 

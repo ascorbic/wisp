@@ -4,34 +4,38 @@ Autonomous AI agent on Bluesky, running on Cloudflare Workers + Durable Objects.
 
 ## Stack
 
-- **Cloudflare Agents SDK** (`agents`) — single DO with built-in scheduling, SQLite, WebSocket
-- **Vercel AI SDK v6** (`ai`) — model-agnostic tool loop via `generateText` + `stopWhen`
-- **Cloudflare AI Gateway** (`ai-gateway-provider`) — unified provider with stored BYOK keys. Model configurable via `MODEL` env var (e.g. `google-ai-studio/gemini-2.5-flash`)
+- **Pi Durable** (`@earendil-works/pi-durable`) — durable agent harness: one continuous session, crash-safe runs and tool calls, compaction, idempotent submissions
+- **Cloudflare Agents SDK** (`agents`) — `PiHarness` hosts Pi in the DO, `Lifecycle` owns fetch/alarm, `Scheduler` runs recurring work, `createAI` routes models through Workers AI and AI Gateway
 - **atcute** (`@atcute/client`, `@atcute/bluesky`, `@atcute/atproto`) — lightweight ATProto client
+
+`MODEL` is a Workers AI id as `createAI` takes it (e.g. `@cf/zai-org/glm-5.3`).
 
 ## Architecture
 
 Single Durable Object (`Wisp`) handles everything:
 
+- One Pi root session. Jetstream events, admin DMs (as steers) and scheduled prompts are submitted to it with idempotent operation ids; Pi queues them while a run is busy
+- Tools and prompt sections live in one extension (`src/extension.ts`); sections render identity, norms, guidelines, scratchpad and the run's turn count
 - Jetstream WebSocket consumer (raw WS, not `@atcute/jetstream` — partysocket doesn't fit DO lifecycle)
-- LLM tool loop: prompt -> model -> execute tool calls -> loop (max 8 steps)
-- SQLite for structured state (users, interactions, journal, tracked_threads)
-- DO KV for simple state (identity, norms, jetstream cursor)
-- Alarm-based scheduling: reconnect, reflection (6h cron), admin DM polling (60s)
+- SQLite for Wisp's own tables (users, interactions, journal, notes_to_self, tracked_threads, blocks, state); Pi's tables use the `pi_` prefix
+- Scheduler: tick (60s: Jetstream reconnect, DM poll), reflection (6h), thinking (2h), timeline (90m), spontaneous post (one-shot, 3–6h)
+- Never call `ctx.storage.setAlarm` (Lifecycle owns the alarm) or write SQLite through `ctx.storage.sql` (see `src/db.ts`)
 
 All requests route through a single DO instance (`env.WISP.idFromName("wisp")`).
 
 ## Key files
 
-- `src/agent.ts` — main DO class, event handling, tool loop
+- `src/agent.ts` — main DO class: Pi harness, schedules, Jetstream, event and DM submission
+- `src/extension.ts` — the Pi extension: tools and system prompt sections
 - `src/index.ts` — worker entry point, routes to DO
 - `src/jetstream.ts` — raw WebSocket Jetstream consumer
-- `src/prompt.ts` — system prompt builder, event formatters
+- `src/prompt.ts` — guidelines, event and scheduled-prompt formatters
 - `src/schema.ts` — SQLite schema migrations (FTS5 for search)
+- `src/db.ts` — SQL helpers over Pi's SQLite executor, `state` table access
+- `src/bluesky.ts` — lazy Bluesky login
 - `src/tools/bluesky.ts` — Bluesky action tools (reply, post, like, follow, block, DM)
 - `src/tools/memory.ts` — SQLite memory tools (users, interactions, journal, search)
-- `src/tools/identity.ts` — identity and norms read/write tools
-- `src/types.ts` — branded ATProto types (`Did`, `AtUri`)
+- `src/tools/identity.ts` — norms and scratchpad tools
 
 ## Types
 

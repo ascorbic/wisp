@@ -1,6 +1,8 @@
-import { tool } from "ai";
-import { z } from "zod";
-import type { Wisp } from "../agent.js";
+import type { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
+import { defineTool } from "@earendil-works/pi-durable";
+import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { sqlOn, type Sql } from "../db.js";
+import { json } from "./result.js";
 
 interface User {
 	did: string;
@@ -38,183 +40,211 @@ interface NoteToSelf {
 	completed_at: number | null;
 }
 
-export function memoryTools(agent: Wisp) {
-	const sql = agent.sql.bind(agent);
+export function memoryTools(db: DurableObjectSqliteDatabase) {
+	const sql: Sql = sqlOn(db);
 
-	return {
-		get_user: tool({
+	return [
+		defineTool({
+			name: "get_user",
 			description:
 				"Look up a user in your memory — your private notes, relationship tier, and interaction history. Use before responding to someone you may have talked to before. Use get_profile to fetch their public Bluesky profile.",
-			inputSchema: z.object({
-				did: z.string().describe("The user's DID"),
-			}),
-			execute: async ({ did }) => {
-				const [user] = sql<User>`SELECT * FROM users WHERE did = ${did}`;
-				if (!user) return { found: false };
-				const interactions = sql<Interaction>`SELECT * FROM interactions WHERE user_did = ${did} ORDER BY created_at DESC LIMIT 20`;
-				return { found: true, user, recentInteractions: interactions };
+			parameters: obj({ did: str({ description: "The user's DID" }) }),
+			replay: "safe",
+			async execute({ did }) {
+				const [user] = await sql<User>`SELECT * FROM users WHERE did = ${did}`;
+				if (!user) return json({ found: false });
+				const recentInteractions = await sql<Interaction>`SELECT * FROM interactions
+					WHERE user_did = ${did} ORDER BY created_at DESC LIMIT 20`;
+				return json({ found: true, user, recentInteractions });
 			},
 		}),
 
-		update_user_notes: tool({
+		defineTool({
+			name: "update_user_notes",
 			description:
-				"Update your private notes about a known user. Write what you've learned about them in natural language.",
-			inputSchema: z.object({
-				did: z.string().describe("The user's DID"),
-				notes: z
-					.string()
-					.describe("Your notes about this person — observations, context, preferences"),
+				"Update your private notes about a known user. Write what you've learned about them in natural language. Replaces the previous notes.",
+			parameters: obj({
+				did: str({ description: "The user's DID" }),
+				notes: str({
+					description: "Your notes about this person — observations, context, preferences",
+				}),
 			}),
-			execute: async ({ did, notes }) => {
-				sql`UPDATE users SET profile = ${notes} WHERE did = ${did}`;
-				return { updated: true };
+			replay: "safe",
+			async execute({ did, notes }) {
+				await sql`UPDATE users SET profile = ${notes} WHERE did = ${did}`;
+				return json({ updated: true });
 			},
 		}),
 
-		set_user_tier: tool({
+		defineTool({
+			name: "set_user_tier",
 			description:
 				"Update a user's relationship tier. Use tiers you define in your norms (e.g. friend, acquaintance, stranger).",
-			inputSchema: z.object({
-				did: z.string().describe("The user's DID"),
-				tier: z.string().describe("Relationship tier"),
+			parameters: obj({
+				did: str({ description: "The user's DID" }),
+				tier: str({ description: "Relationship tier" }),
 			}),
-			execute: async ({ did, tier }) => {
-				sql`UPDATE users SET tier = ${tier} WHERE did = ${did}`;
-				return { updated: true };
+			replay: "safe",
+			async execute({ did, tier }) {
+				await sql`UPDATE users SET tier = ${tier} WHERE did = ${did}`;
+				return json({ updated: true });
 			},
 		}),
 
-		log_interaction: tool({
+		defineTool({
+			name: "log_interaction",
 			description: "Record an interaction with a user. Call this after each meaningful exchange.",
-			inputSchema: z.object({
-				user_did: z.string().describe("The user's DID"),
-				direction: z.enum(["inbound", "outbound"]).describe("Direction of the interaction"),
-				type: z.enum(["mention", "reply", "like", "follow", "dm"]).describe("Type of interaction"),
-				uri: z.string().optional().describe("AT URI of the relevant record"),
-				summary: z.string().describe("One-line summary of the interaction"),
+			parameters: obj({
+				user_did: str({ description: "The user's DID" }),
+				direction: oneOf(["inbound", "outbound"], { description: "Direction of the interaction" }),
+				type: oneOf(["mention", "reply", "like", "follow", "dm"], {
+					description: "Type of interaction",
+				}),
+				uri: opt(str({ description: "AT URI of the relevant record" })),
+				summary: str({ description: "One-line summary of the interaction" }),
 			}),
-			execute: async ({ user_did, direction, type, uri, summary }) => {
-				const now = Date.now();
-
-				// Ensure user exists
-				sql`INSERT INTO users (did, first_seen, last_seen, interaction_count)
-					VALUES (${user_did}, ${now}, ${now}, 0)
-					ON CONFLICT(did) DO NOTHING`;
-
-				// Update last_seen and count
-				sql`UPDATE users SET last_seen = ${now}, interaction_count = interaction_count + 1 WHERE did = ${user_did}`;
-
-				sql`INSERT INTO interactions (user_did, direction, type, uri, summary, created_at)
-					VALUES (${user_did}, ${direction}, ${type}, ${uri ?? null}, ${summary}, ${now})`;
-
-				return { logged: true };
+			replay: "safe",
+			async execute({ user_did, direction, type, uri, summary }, api) {
+				const toolCall = String(api.taskId);
+				await db.transaction(async (tx) => {
+					const sql = sqlOn(tx);
+					const [existing] = await sql`SELECT id FROM interactions WHERE tool_call = ${toolCall}`;
+					if (existing) return;
+					const now = Date.now();
+					await sql`INSERT INTO users (did, first_seen, last_seen, interaction_count)
+						VALUES (${user_did}, ${now}, ${now}, 0)
+						ON CONFLICT(did) DO NOTHING`;
+					await sql`UPDATE users SET last_seen = ${now}, interaction_count = interaction_count + 1
+						WHERE did = ${user_did}`;
+					await sql`INSERT INTO interactions (user_did, direction, type, uri, summary, created_at, tool_call)
+						VALUES (${user_did}, ${direction}, ${type}, ${uri ?? null}, ${summary}, ${now}, ${toolCall})`;
+				});
+				return json({ logged: true });
 			},
 		}),
 
-		journal: tool({
+		defineTool({
+			name: "journal",
 			description:
 				"Log an observation, thought, or decision to your journal. Use for things worth remembering but that don't belong in a user profile.",
-			inputSchema: z.object({
-				topic: z.string().describe("Short category tag"),
-				content: z.string().describe("The observation or thought"),
+			parameters: obj({
+				topic: str({ description: "Short category tag" }),
+				content: str({ description: "The observation or thought" }),
 			}),
-			execute: async ({ topic, content }) => {
-				const now = Date.now();
-				sql`INSERT INTO journal (topic, content, created_at) VALUES (${topic}, ${content}, ${now})`;
-				return { logged: true };
+			replay: "safe",
+			async execute({ topic, content }, api) {
+				await sql`INSERT INTO journal (topic, content, created_at, tool_call)
+					VALUES (${topic}, ${content}, ${Date.now()}, ${String(api.taskId)})
+					ON CONFLICT(tool_call) WHERE tool_call IS NOT NULL DO NOTHING`;
+				return json({ logged: true });
 			},
 		}),
 
-		search_memory: tool({
+		defineTool({
+			name: "search_memory",
 			description:
 				"Full-text search across your private notes and journal entries. Use when you want to recall something from your own memory.",
-			inputSchema: z.object({
-				query: z.string().describe("Search terms"),
+			parameters: obj({
+				query: str({
+					description: "Search terms (SQLite FTS5 syntax: OR and NOT must be uppercase)",
+				}),
 			}),
-			execute: async ({ query }) => {
-				const users = sql<
-					Pick<User, "did" | "handle" | "profile">
-				>`SELECT u.did, u.handle, u.profile FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${query} LIMIT 10`;
-				const entries = sql<JournalEntry>`SELECT j.* FROM journal_fts f JOIN journal j ON f.rowid = j.rowid WHERE journal_fts MATCH ${query} ORDER BY j.created_at DESC LIMIT 10`;
-				return { users, journal: entries };
+			replay: "safe",
+			async execute({ query }) {
+				const search = async (match: string) => ({
+					users: await sql<
+						Pick<User, "did" | "handle" | "profile">
+					>`SELECT u.did, u.handle, u.profile
+						FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${match} LIMIT 10`,
+					journal: await sql<JournalEntry>`SELECT j.id, j.topic, j.content, j.created_at
+						FROM journal_fts f JOIN journal j ON f.rowid = j.rowid WHERE journal_fts MATCH ${match}
+						ORDER BY j.created_at DESC LIMIT 10`,
+				});
+				try {
+					return json(await search(query));
+				} catch (error) {
+					if (!String(error).includes("fts5")) throw error;
+					// Terms such as handles and URLs are FTS5 syntax errors unquoted; match each as a phrase.
+					const quoted = query
+						.split(/\s+/)
+						.filter(Boolean)
+						.map((term) => `"${term.replaceAll('"', '""')}"`)
+						.join(" ");
+					return json({ ...(await search(quoted)), searchedAs: quoted });
+				}
 			},
 		}),
 
-		query_users: tool({
+		defineTool({
+			name: "query_users",
 			description:
 				"List known users from your memory. Filter by tier, sort by recency or interaction count. Supports pagination. Use search_users to find people on Bluesky.",
-			inputSchema: z.object({
-				tier: z.string().optional().describe("Filter by relationship tier"),
-				limit: z.number().optional().default(20).describe("Max results"),
-				offset: z
-					.number()
-					.optional()
-					.default(0)
-					.describe("Skip this many results (for pagination)"),
-				order_by: z
-					.enum(["last_seen", "interaction_count", "first_seen"])
-					.optional()
-					.default("last_seen")
-					.describe("Sort field"),
+			parameters: obj({
+				tier: opt(str({ description: "Filter by relationship tier" })),
+				limit: opt(int({ minimum: 1, maximum: 100, description: "Max results (default 20)" })),
+				offset: opt(int({ minimum: 0, description: "Skip this many results (for pagination)" })),
+				order_by: opt(
+					oneOf(["last_seen", "interaction_count", "first_seen"], {
+						description: "Sort field (default last_seen)",
+					}),
+				),
 			}),
-			execute: async ({ tier, limit, offset, order_by }) => {
-				let users: User[];
-				if (tier) {
-					if (order_by === "interaction_count") {
-						users = sql<User>`SELECT * FROM users WHERE tier = ${tier} ORDER BY interaction_count DESC LIMIT ${limit} OFFSET ${offset}`;
-					} else if (order_by === "first_seen") {
-						users = sql<User>`SELECT * FROM users WHERE tier = ${tier} ORDER BY first_seen DESC LIMIT ${limit} OFFSET ${offset}`;
-					} else {
-						users = sql<User>`SELECT * FROM users WHERE tier = ${tier} ORDER BY last_seen DESC LIMIT ${limit} OFFSET ${offset}`;
-					}
-				} else if (order_by === "interaction_count") {
-					users = sql<User>`SELECT * FROM users ORDER BY interaction_count DESC LIMIT ${limit} OFFSET ${offset}`;
-				} else if (order_by === "first_seen") {
-					users = sql<User>`SELECT * FROM users ORDER BY first_seen DESC LIMIT ${limit} OFFSET ${offset}`;
-				} else {
-					users = sql<User>`SELECT * FROM users ORDER BY last_seen DESC LIMIT ${limit} OFFSET ${offset}`;
-				}
-				const [{ total }] = tier
-					? sql<{ total: number }>`SELECT COUNT(*) as total FROM users WHERE tier = ${tier}`
-					: sql<{ total: number }>`SELECT COUNT(*) as total FROM users`;
-				return { users, total, offset, limit };
+			replay: "safe",
+			async execute({ tier, limit = 20, offset = 0, order_by = "last_seen" }) {
+				// order_by is one of three column names, checked by the schema; columns cannot be bound.
+				const users = await db.all<User>(
+					`SELECT * FROM users WHERE (?1 IS NULL OR tier = ?1) ORDER BY ${order_by} DESC LIMIT ?2 OFFSET ?3`,
+					tier ?? null,
+					limit,
+					offset,
+				);
+				const [{ total }] = await sql<{ total: number }>`SELECT COUNT(*) AS total FROM users
+					WHERE (${tier ?? null} IS NULL OR tier = ${tier ?? null})`;
+				return json({ users, total, offset, limit });
 			},
 		}),
 
-		note_to_self: tool({
+		defineTool({
+			name: "note_to_self",
 			description:
 				"Queue a topic to think about later during your next thinking time. Use when something comes up that you want to research or explore but shouldn't do right now.",
-			inputSchema: z.object({
-				topic: z.string().describe("Short label for the note"),
-				content: z.string().describe("What you want to think about or investigate"),
+			parameters: obj({
+				topic: str({ description: "Short label for the note" }),
+				content: str({ description: "What you want to think about or investigate" }),
 			}),
-			execute: async ({ topic, content }) => {
-				const now = Date.now();
-				sql`INSERT INTO notes_to_self (topic, content, created_at) VALUES (${topic}, ${content}, ${now})`;
-				return { queued: true };
+			replay: "safe",
+			async execute({ topic, content }, api) {
+				await sql`INSERT INTO notes_to_self (topic, content, created_at, tool_call)
+					VALUES (${topic}, ${content}, ${Date.now()}, ${String(api.taskId)})
+					ON CONFLICT(tool_call) WHERE tool_call IS NOT NULL DO NOTHING`;
+				return json({ queued: true });
 			},
 		}),
 
-		get_notes_to_self: tool({
+		defineTool({
+			name: "get_notes_to_self",
 			description: "List your pending notes to self — topics you've queued for later thinking.",
-			inputSchema: z.object({}),
-			execute: async () => {
-				const notes = sql<NoteToSelf>`SELECT * FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
-				return { notes };
+			parameters: obj({}),
+			replay: "safe",
+			async execute() {
+				const notes =
+					await sql<NoteToSelf>`SELECT id, topic, content, status, created_at, completed_at
+					FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
+				return json({ notes });
 			},
 		}),
 
-		resolve_note: tool({
+		defineTool({
+			name: "resolve_note",
 			description:
 				"Mark a note to self as done after you've thought about it and journaled your findings.",
-			inputSchema: z.object({
-				id: z.number().describe("The note ID to resolve"),
-			}),
-			execute: async ({ id }) => {
-				const now = Date.now();
-				sql`UPDATE notes_to_self SET status = 'done', completed_at = ${now} WHERE id = ${id}`;
-				return { resolved: true };
+			parameters: obj({ id: int({ description: "The note ID to resolve" }) }),
+			replay: "safe",
+			async execute({ id }) {
+				await sql`UPDATE notes_to_self SET status = 'done', completed_at = ${Date.now()}
+					WHERE id = ${id} AND status = 'pending'`;
+				return json({ resolved: true });
 			},
 		}),
-	};
+	];
 }

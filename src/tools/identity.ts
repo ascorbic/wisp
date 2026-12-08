@@ -1,40 +1,45 @@
-import { tool } from "ai";
-import { z } from "zod";
-import type { Wisp } from "../agent.js";
+import { defineTool } from "@earendil-works/pi-durable";
+import { obj, str } from "@earendil-works/pi-schema";
+import { setState, type Sql } from "../db.js";
+import { json, toolError } from "./result.js";
 
-export function identityTools(agent: Wisp) {
-	return {
-		read_identity: tool({
-			description: "Read your identity text — who you are, your core values, your creator.",
-			inputSchema: z.object({}),
-			execute: async () => {
-				const identity = await agent.getKv<string>("identity");
-				return { identity: identity ?? "(no identity set)" };
-			},
-		}),
+export const SCRATCHPAD_MAX_CHARS = 8000;
 
-		read_norms: tool({
+export function identityTools(sql: Sql) {
+	return [
+		defineTool({
+			name: "update_norms",
 			description:
-				"Read your current behavioral norms — the guidelines you've written for yourself.",
-			inputSchema: z.object({}),
-			execute: async () => {
-				const norms = await agent.getKv<string>("norms");
-				return { norms: norms ?? "(no norms yet — you should develop some)" };
-			},
-		}),
-
-		update_norms: tool({
-			description:
-				"Rewrite your behavioral norms. These are YOUR rules that YOU maintain. Update them when you learn something about how to behave better in social situations.",
-			inputSchema: z.object({
-				norms: z
-					.string()
-					.describe("Your complete updated norms text. This replaces the current norms entirely."),
+				"Rewrite your behavioral norms. These are YOUR rules that YOU maintain. Update them when you learn something about how to behave better in social situations. Your norms are shown in your system prompt.",
+			parameters: obj({
+				norms: str({
+					description:
+						"Your complete updated norms text. This replaces the current norms entirely.",
+				}),
 			}),
-			execute: async ({ norms }) => {
-				await agent.putKv("norms", norms);
-				return { updated: true };
+			replay: "safe",
+			async execute({ norms }) {
+				await setState(sql, "norms", norms);
+				return json({ updated: true });
 			},
 		}),
-	};
+
+		defineTool({
+			name: "update_scratchpad",
+			description: `Rewrite your scratchpad: your working notes on what you're doing now and what you mean to do next. It is shown in your system prompt and survives context compaction. Replaces the current scratchpad entirely. At most ${SCRATCHPAD_MAX_CHARS} characters.`,
+			parameters: obj({
+				content: str({ description: "Your complete updated scratchpad" }),
+			}),
+			replay: "safe",
+			async execute({ content }) {
+				if (content.length > SCRATCHPAD_MAX_CHARS) {
+					return toolError(
+						`Scratchpad is ${content.length} characters; the limit is ${SCRATCHPAD_MAX_CHARS}. Cut at least ${content.length - SCRATCHPAD_MAX_CHARS} characters, moving anything worth keeping to your journal.`,
+					);
+				}
+				await setState(sql, "scratchpad", content);
+				return json({ updated: true });
+			},
+		}),
+	];
 }

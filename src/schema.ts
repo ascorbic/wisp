@@ -1,6 +1,11 @@
-/** Run all schema migrations. Called in agent constructor. */
-export function migrate(sql: TemplateLiteralSQL) {
-	sql`CREATE TABLE IF NOT EXISTS users (
+import type { SqliteExecutor } from "@earendil-works/chord/sqlite";
+import { sqlOn } from "./db.js";
+
+/** Run all schema migrations. Idempotent; runs on every start. */
+export async function migrate(db: SqliteExecutor) {
+	const sql = sqlOn(db);
+
+	await sql`CREATE TABLE IF NOT EXISTS users (
 		did TEXT PRIMARY KEY,
 		handle TEXT,
 		profile TEXT,
@@ -10,7 +15,7 @@ export function migrate(sql: TemplateLiteralSQL) {
 		last_seen INTEGER
 	)`;
 
-	sql`CREATE TABLE IF NOT EXISTS interactions (
+	await sql`CREATE TABLE IF NOT EXISTS interactions (
 		id INTEGER PRIMARY KEY,
 		user_did TEXT REFERENCES users(did),
 		direction TEXT,
@@ -20,19 +25,19 @@ export function migrate(sql: TemplateLiteralSQL) {
 		created_at INTEGER
 	)`;
 
-	sql`CREATE TABLE IF NOT EXISTS journal (
+	await sql`CREATE TABLE IF NOT EXISTS journal (
 		id INTEGER PRIMARY KEY,
 		topic TEXT,
 		content TEXT,
 		created_at INTEGER
 	)`;
 
-	sql`CREATE TABLE IF NOT EXISTS tracked_threads (
+	await sql`CREATE TABLE IF NOT EXISTS tracked_threads (
 		rootUri TEXT PRIMARY KEY,
 		lastActivity INTEGER
 	)`;
 
-	sql`CREATE TABLE IF NOT EXISTS notes_to_self (
+	await sql`CREATE TABLE IF NOT EXISTS notes_to_self (
 		id INTEGER PRIMARY KEY,
 		topic TEXT,
 		content TEXT,
@@ -41,13 +46,7 @@ export function migrate(sql: TemplateLiteralSQL) {
 		completed_at INTEGER
 	)`;
 
-	sql`CREATE TABLE IF NOT EXISTS activity_log (
-		id INTEGER PRIMARY KEY,
-		summary TEXT,
-		created_at INTEGER
-	)`;
-
-	sql`CREATE TABLE IF NOT EXISTS blocks (
+	await sql`CREATE TABLE IF NOT EXISTS blocks (
 		blocker_did TEXT NOT NULL,
 		subject_did TEXT NOT NULL,
 		rkey TEXT NOT NULL,
@@ -55,44 +54,62 @@ export function migrate(sql: TemplateLiteralSQL) {
 		PRIMARY KEY (blocker_did, rkey)
 	)`;
 
-	sql`CREATE INDEX IF NOT EXISTS blocks_subject ON blocks(subject_did)`;
+	await sql`CREATE INDEX IF NOT EXISTS blocks_subject ON blocks(subject_did)`;
+
+	await sql`CREATE TABLE IF NOT EXISTS activity_log (
+		id INTEGER PRIMARY KEY,
+		summary TEXT,
+		created_at INTEGER
+	)`;
+
+	await sql`CREATE TABLE IF NOT EXISTS state (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	)`;
+
+	// The Pi tool call that wrote a row, so a call rerun after a restart finds its own row instead of writing another.
+	for (const table of ["interactions", "journal", "notes_to_self"] as const) {
+		const columns = await sql<{ name: string }>`SELECT name FROM pragma_table_info(${table})`;
+		if (!columns.some((column) => column.name === "tool_call")) {
+			await db.exec(`ALTER TABLE ${table} ADD COLUMN tool_call TEXT`);
+		}
+		await db.exec(
+			`CREATE UNIQUE INDEX IF NOT EXISTS ${table}_tool_call ON ${table}(tool_call) WHERE tool_call IS NOT NULL`,
+		);
+	}
 
 	// FTS5 virtual tables for search
-	sql`CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5(
+	await sql`CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5(
 		handle, profile, content=users, content_rowid=rowid
 	)`;
 
-	sql`CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(
+	await sql`CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(
 		topic, content, content=journal, content_rowid=rowid
 	)`;
 
 	// Triggers to keep FTS in sync
-	sql`CREATE TRIGGER IF NOT EXISTS users_ai AFTER INSERT ON users BEGIN
+	await sql`CREATE TRIGGER IF NOT EXISTS users_ai AFTER INSERT ON users BEGIN
 		INSERT INTO users_fts(rowid, handle, profile) VALUES (new.rowid, new.handle, new.profile);
 	END`;
 
-	sql`CREATE TRIGGER IF NOT EXISTS users_au AFTER UPDATE ON users BEGIN
+	await sql`CREATE TRIGGER IF NOT EXISTS users_au AFTER UPDATE ON users BEGIN
 		INSERT INTO users_fts(users_fts, rowid, handle, profile) VALUES ('delete', old.rowid, old.handle, old.profile);
 		INSERT INTO users_fts(rowid, handle, profile) VALUES (new.rowid, new.handle, new.profile);
 	END`;
 
-	sql`CREATE TRIGGER IF NOT EXISTS users_ad AFTER DELETE ON users BEGIN
+	await sql`CREATE TRIGGER IF NOT EXISTS users_ad AFTER DELETE ON users BEGIN
 		INSERT INTO users_fts(users_fts, rowid, handle, profile) VALUES ('delete', old.rowid, old.handle, old.profile);
 	END`;
 
-	sql`CREATE TRIGGER IF NOT EXISTS journal_ai AFTER INSERT ON journal BEGIN
+	await sql`CREATE TRIGGER IF NOT EXISTS journal_ai AFTER INSERT ON journal BEGIN
 		INSERT INTO journal_fts(rowid, topic, content) VALUES (new.rowid, new.topic, new.content);
 	END`;
 
-	sql`CREATE TRIGGER IF NOT EXISTS journal_ad AFTER DELETE ON journal BEGIN
+	await sql`CREATE TRIGGER IF NOT EXISTS journal_ad AFTER DELETE ON journal BEGIN
 		INSERT INTO journal_fts(journal_fts, rowid, topic, content) VALUES ('delete', old.rowid, old.topic, old.content);
 	END`;
-}
 
-/** Tagged template SQL type matching the Agents SDK. */
-type TemplateLiteralSQL = {
-	<T = Record<string, string | number | boolean | null>>(
-		strings: TemplateStringsArray,
-		...values: (string | number | boolean | null)[]
-	): T[];
-};
+	// Regenerates the indexes from their content tables, which are not changed.
+	await sql`INSERT INTO users_fts(users_fts) VALUES ('rebuild')`;
+	await sql`INSERT INTO journal_fts(journal_fts) VALUES ('rebuild')`;
+}
