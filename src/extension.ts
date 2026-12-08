@@ -36,7 +36,7 @@ function logged(tool: ToolRegistration): ToolRegistration {
 export function wispExtension(
 	db: DurableObjectSqliteDatabase,
 	bluesky: () => Promise<Bluesky>,
-	model: Model<Api>,
+	summaryModel: Model<Api>,
 ): Extension {
 	const sql = sqlOn(db);
 	const tools: ToolRegistration[] = [
@@ -48,7 +48,7 @@ export function wispExtension(
 	return defineExtension({
 		name: "wisp",
 		tools: tools.map(logged),
-		hooks: [compactionHook(model), stablePromptHook()],
+		hooks: [compactionHook(summaryModel), stablePromptHook()],
 		sections: [
 			section("identity", async () => getState(sql, "identity")),
 			section("norms", async () => (await getState(sql, "norms")) || undefined),

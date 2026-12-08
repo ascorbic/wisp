@@ -71,6 +71,8 @@ export class Wisp extends DurableObject<Env> {
 	private readonly readSql = readSqlOn(this.ctx.storage);
 	private readonly ai = createAI({ binding: this.env.AI, id: this.env.CF_AIG_GATEWAY_ID });
 	private readonly model = this.ai(this.env.MODEL);
+	/** GLM-5.3 at default reasoning spends most of a summary's output budget thinking, and can exhaust it. */
+	private readonly summaryModel = this.ai(this.env.MODEL, { reasoningEffort: "low" });
 	private readonly models = (() => {
 		const models = createModels();
 		models.setProvider(this.ai.provider);
@@ -80,7 +82,7 @@ export class Wisp extends DurableObject<Env> {
 	private readonly harness = new PiHarness({
 		harness: ({ storage, context, instrument }) => {
 			const registry = createRegistry();
-			registry.install(wispExtension(this.db, bluesky, this.model));
+			registry.install(wispExtension(this.db, bluesky, this.summaryModel));
 			return Harness.open(
 				storage,
 				instrument({
