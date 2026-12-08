@@ -2,7 +2,6 @@ import type { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/c
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	defineExtension,
-	LiveDoc,
 	section,
 	type Extension,
 	type ToolRegistration,
@@ -10,7 +9,8 @@ import {
 import type { Bluesky } from "./bluesky.js";
 import { compactionHook } from "./compaction.js";
 import { getState, sqlOn } from "./db.js";
-import { formatRunStatus, GUIDELINES } from "./prompt.js";
+import { GUIDELINES } from "./prompt.js";
+import { stablePromptHook } from "./stable-prompt.js";
 import { blueskyTools, resolveHandle } from "./tools/bluesky.js";
 import { identityTools } from "./tools/identity.js";
 import { memoryTools } from "./tools/memory.js";
@@ -48,17 +48,12 @@ export function wispExtension(
 	return defineExtension({
 		name: "wisp",
 		tools: tools.map(logged),
-		hooks: [compactionHook(model)],
+		hooks: [compactionHook(model), stablePromptHook()],
 		sections: [
 			section("identity", async () => getState(sql, "identity")),
 			section("norms", async () => (await getState(sql, "norms")) || undefined),
 			section("guidelines", () => GUIDELINES),
 			section("scratchpad", async () => (await getState(sql, "scratchpad")) || "(empty)"),
-			section("run", async ({ conversationId, agent, read }, context) => {
-				const live = await read.snapshot(LiveDoc, conversationId, context);
-				if (!live?.run || agent.maxTurns === undefined) return undefined;
-				return formatRunStatus(live.run.turns, agent.maxTurns);
-			}),
 		],
 	});
 }
