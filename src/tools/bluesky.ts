@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import type { Client } from "@atcute/client";
 import { ok } from "@atcute/client";
 import type { Did, Nsid, ResourceUri } from "@atcute/lexicons";
+import { parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
 import { tokenize, type Token } from "@atcute/bluesky-richtext-parser";
 import RichtextBuilder from "@atcute/bluesky-richtext-builder";
 import { getPdsEndpoint, type DidDocument } from "@atcute/identity";
@@ -12,6 +13,7 @@ import { arr, bool, int, obj, oneOf, opt, str, unknown, map } from "@earendil-wo
 import type { Bluesky } from "../bluesky.js";
 import { setState, type Sql } from "../db.js";
 import { json, toolError } from "./result.js";
+import { replyRefs } from "./thread.js";
 
 const POST_MAX_GRAPHEMES = 300;
 
@@ -214,12 +216,13 @@ function formatFeedItem(item: {
 
 /**
  * Create a record in Wisp's own repo at most once per tool call. The rkey is chosen once and memoized in the call's
- * task, so a call rerun after a restart finds the record it already wrote instead of writing a second one.
+ * task, so a call rerun after a restart finds the record it already wrote instead of writing a second one. A record
+ * given as a function is built only when there is none yet, so a rerun whose lookups would now fail still finds it.
  */
 async function createOnce(
 	{ rpc, did }: Bluesky,
 	collection: Nsid,
-	record: Record<string, unknown>,
+	record: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
 	api: ToolExecutionApi,
 	context: Context,
 ): Promise<{ uri: string; cid: string }> {
@@ -230,7 +233,12 @@ async function createOnce(
 	if (existing.ok) return { uri: existing.data.uri, cid: existing.data.cid ?? "" };
 	const created = await ok(
 		rpc.post("com.atproto.repo.createRecord", {
-			input: { repo: did, collection, rkey, record },
+			input: {
+				repo: did,
+				collection,
+				rkey,
+				record: typeof record === "function" ? await record() : record,
+			},
 		}),
 	);
 	return { uri: created.uri, cid: created.cid };
@@ -241,31 +249,46 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 		defineTool({
 			name: "reply",
 			description:
-				"Reply to a post. You must provide the root and parent references for threading.",
+				"Reply to a post. Give the AT URI of the post you're replying to; the thread it belongs to is looked up for you.",
 			parameters: obj({
 				text: str({ description: `Reply text, at most ${POST_MAX_GRAPHEMES} characters` }),
-				root: strongRef("Root post of the thread"),
-				parent: strongRef("Post you're replying to"),
+				parent: str({ description: "AT URI of the post you're replying to" }),
 				raw: opt(bool({ description: "Skip auto-linking mentions/URLs/hashtags. Default false." })),
 			}),
 			replay: "safe",
-			async execute({ text, root, parent, raw }, api, context) {
+			async execute({ text, parent: parentUri, raw }, api, context) {
 				const bsky = await bluesky();
-				const rt = raw ? { text } : await buildRichText(text, bsky.rpc);
-				const error = tooLong(rt.text);
-				if (error) return toolError(error);
 				const result = await createOnce(
 					bsky,
 					"app.bsky.feed.post",
-					{
-						$type: "app.bsky.feed.post",
-						text: rt.text,
-						facets: rt.facets,
-						reply: {
-							root: { uri: root.uri as ResourceUri, cid: root.cid },
-							parent: { uri: parent.uri as ResourceUri, cid: parent.cid },
-						},
-						createdAt: new Date().toISOString(),
+					async () => {
+						const parsed = parseCanonicalResourceUri(parentUri);
+						if (!parsed.ok || parsed.value.collection !== "app.bsky.feed.post") {
+							throw new Error(
+								`Not replied: ${parentUri} is not the AT URI of a post (at://<did>/app.bsky.feed.post/<rkey>).`,
+							);
+						}
+						const { repo, collection, rkey } = parsed.value;
+						const record = await getRecordFromPds(repo, collection, rkey);
+						if (!record.cid) throw new Error(`Not replied: ${parentUri} came back without a CID.`);
+						const { root, parent } = replyRefs({
+							uri: record.uri,
+							cid: record.cid,
+							value: record.value,
+						});
+						const rt = raw ? { text } : await buildRichText(text, bsky.rpc);
+						const error = tooLong(rt.text);
+						if (error) throw new Error(error);
+						return {
+							$type: "app.bsky.feed.post",
+							text: rt.text,
+							facets: rt.facets,
+							reply: {
+								root: { uri: root.uri as ResourceUri, cid: root.cid },
+								parent: { uri: parent.uri as ResourceUri, cid: parent.cid },
+							},
+							createdAt: new Date().toISOString(),
+						};
 					},
 					api,
 					context,

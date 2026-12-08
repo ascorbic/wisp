@@ -20,6 +20,7 @@ const LEDGER_TOOLS = new Set([
 	"update_profile",
 	"dm_admin",
 	"log_interaction",
+	"correct_interaction",
 	"journal",
 	"note_to_self",
 	"resolve_note",

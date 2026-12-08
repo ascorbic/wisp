@@ -3,7 +3,7 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { sqlOn, type Sql } from "../db.js";
-import { json } from "./result.js";
+import { json, toolError } from "./result.js";
 
 interface User {
 	did: string;
@@ -41,6 +41,20 @@ interface NoteToSelf {
 	completed_at: number | null;
 }
 
+const TIME_COLUMNS = new Set(["first_seen", "last_seen", "created_at", "completed_at"]);
+
+/** Times are stored as epoch milliseconds and shown to Wisp as ISO 8601 UTC. */
+function readable<T extends object>(row: T): T {
+	return Object.fromEntries(
+		Object.entries(row).map(([key, value]) => [
+			key,
+			TIME_COLUMNS.has(key) && typeof value === "number" ? new Date(value).toISOString() : value,
+		]),
+	) as T;
+}
+
+const INTERACTION_COLUMNS = "id, user_did, direction, type, uri, summary, created_at";
+
 /**
  * The row's dedupe key, memoized in the call's task so a call rerun after a restart finds the row it already wrote.
  */
@@ -61,9 +75,15 @@ export function memoryTools(db: SqliteDatabase) {
 			async execute({ did }) {
 				const [user] = await sql<User>`SELECT * FROM users WHERE did = ${did}`;
 				if (!user) return json({ found: false });
-				const recentInteractions = await sql<Interaction>`SELECT * FROM interactions
-					WHERE user_did = ${did} ORDER BY created_at DESC LIMIT 20`;
-				return json({ found: true, user, recentInteractions });
+				const recentInteractions = await db.all<Interaction>(
+					`SELECT ${INTERACTION_COLUMNS} FROM interactions WHERE user_did = ? ORDER BY created_at DESC LIMIT 20`,
+					did,
+				);
+				return json({
+					found: true,
+					user: readable(user),
+					recentInteractions: recentInteractions.map(readable),
+				});
 			},
 		}),
 
@@ -132,6 +152,58 @@ export function memoryTools(db: SqliteDatabase) {
 		}),
 
 		defineTool({
+			name: "correct_interaction",
+			description:
+				"Fix an interaction you logged wrongly: move it to the right user, or change its summary, type or direction. Interaction ids are in get_user's recentInteractions.",
+			parameters: obj({
+				id: int({ description: "The interaction's id" }),
+				user_did: opt(str({ description: "The DID of the user it was actually with" })),
+				direction: opt(
+					oneOf(["inbound", "outbound"], { description: "Direction of the interaction" }),
+				),
+				type: opt(
+					oneOf(["mention", "reply", "like", "follow", "dm"], {
+						description: "Type of interaction",
+					}),
+				),
+				summary: opt(str({ description: "One-line summary of the interaction" })),
+			}),
+			replay: "safe",
+			async execute({ id, user_did: givenDid, direction, type, summary: givenSummary }) {
+				const user_did = givenDid || undefined;
+				const summary = givenSummary || undefined;
+				const interaction = await db.transaction(async (tx) => {
+					const sql = sqlOn(tx);
+					const [current] = await sql<Interaction>`SELECT * FROM interactions WHERE id = ${id}`;
+					if (!current) return undefined;
+					if (user_did && user_did !== current.user_did) {
+						await sql`UPDATE users SET interaction_count = MAX(interaction_count - 1, 0)
+							WHERE did = ${current.user_did}`;
+						await sql`INSERT INTO users (did, first_seen, last_seen, interaction_count)
+							VALUES (${user_did}, ${current.created_at}, ${current.created_at}, 0)
+							ON CONFLICT(did) DO NOTHING`;
+						await sql`UPDATE users SET interaction_count = interaction_count + 1,
+							last_seen = MAX(COALESCE(last_seen, 0), ${current.created_at})
+							WHERE did = ${user_did}`;
+					}
+					await sql`UPDATE interactions SET
+						user_did = COALESCE(${user_did ?? null}, user_did),
+						direction = COALESCE(${direction ?? null}, direction),
+						type = COALESCE(${type ?? null}, type),
+						summary = COALESCE(${summary ?? null}, summary)
+						WHERE id = ${id}`;
+					const [updated] = await tx.all<Interaction>(
+						`SELECT ${INTERACTION_COLUMNS} FROM interactions WHERE id = ?`,
+						id,
+					);
+					return updated;
+				});
+				if (!interaction) return toolError(`No interaction has id ${id}.`);
+				return json({ corrected: true, interaction: readable(interaction) });
+			},
+		}),
+
+		defineTool({
 			name: "journal",
 			description:
 				"Log an observation, thought, or decision to your journal. Use for things worth remembering but that don't belong in a user profile.",
@@ -151,23 +223,49 @@ export function memoryTools(db: SqliteDatabase) {
 		defineTool({
 			name: "search_memory",
 			description:
-				"Full-text search across your private notes and journal entries. Use when you want to recall something from your own memory.",
+				"Full-text search across your notes on users and your journal entries, however old. Journal matches come back best match first unless you choose newest or oldest; page through them with offset.",
 			parameters: obj({
 				query: str({
 					description: "Search terms (SQLite FTS5 syntax: OR and NOT must be uppercase)",
 				}),
+				order_by: opt(
+					oneOf(["relevance", "newest", "oldest"], {
+						description: "Order of journal matches (default relevance)",
+					}),
+				),
+				limit: opt(
+					int({ minimum: 1, maximum: 50, description: "Max journal matches (default 10)" }),
+				),
+				offset: opt(
+					int({ minimum: 0, description: "Skip this many journal matches (for paging)" }),
+				),
 			}),
 			replay: "safe",
-			async execute({ query }) {
-				const search = async (match: string) => ({
-					users: await sql<
+			async execute({ query, order_by = "relevance", limit = 10, offset = 0 }) {
+				// order_by picks one of three fixed clauses, checked by the schema; ORDER BY cannot be bound.
+				const order = {
+					relevance: "f.rank, j.id",
+					newest: "j.created_at DESC, j.id DESC",
+					oldest: "j.created_at ASC, j.id ASC",
+				}[order_by];
+				const search = async (match: string) => {
+					const users = await sql<
 						Pick<User, "did" | "handle" | "profile">
 					>`SELECT u.did, u.handle, u.profile
-						FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${match} LIMIT 10`,
-					journal: await sql<JournalEntry>`SELECT j.id, j.topic, j.content, j.created_at
-						FROM journal_fts f JOIN journal j ON f.rowid = j.rowid WHERE journal_fts MATCH ${match}
-						ORDER BY j.created_at DESC LIMIT 10`,
-				});
+						FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${match}
+						ORDER BY f.rank LIMIT 10`;
+					const journal = await db.all<JournalEntry>(
+						`SELECT j.id, j.topic, j.content, j.created_at
+						FROM journal_fts f JOIN journal j ON f.rowid = j.rowid WHERE journal_fts MATCH ?
+						ORDER BY ${order} LIMIT ? OFFSET ?`,
+						match,
+						limit,
+						offset,
+					);
+					const [{ total }] = await sql<{ total: number }>`SELECT COUNT(*) AS total
+						FROM journal_fts WHERE journal_fts MATCH ${match}`;
+					return { users, journal: journal.map(readable), journalTotal: total, offset, limit };
+				};
 				try {
 					return json(await search(query));
 				} catch {
@@ -208,7 +306,7 @@ export function memoryTools(db: SqliteDatabase) {
 				);
 				const [{ total }] = await sql<{ total: number }>`SELECT COUNT(*) AS total FROM users
 					WHERE (${tier ?? null} IS NULL OR tier = ${tier ?? null})`;
-				return json({ users, total, offset, limit });
+				return json({ users: users.map(readable), total, offset, limit });
 			},
 		}),
 
@@ -238,7 +336,7 @@ export function memoryTools(db: SqliteDatabase) {
 				const notes =
 					await sql<NoteToSelf>`SELECT id, topic, content, status, created_at, completed_at
 					FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
-				return json({ notes });
+				return json({ notes: notes.map(readable) });
 			},
 		}),
 
