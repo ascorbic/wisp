@@ -25,7 +25,7 @@ function logged(tool: ToolRegistration): ToolRegistration {
 				console.log(`Tool result: ${tool.name} → ${JSON.stringify(result).slice(0, 500)}`);
 				return result;
 			} catch (error) {
-				console.error(`Tool error: ${tool.name}`, error);
+				console.error(`Tool error: ${tool.name}: ${String(error)}`, error);
 				throw error;
 			}
 		},

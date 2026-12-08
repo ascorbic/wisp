@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
+import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { sqlOn, type Sql } from "../db.js";
@@ -48,7 +48,7 @@ function rowKey(api: ToolExecutionApi, context: Context): Promise<string> {
 	return api.memo("row", crypto.randomUUID(), context);
 }
 
-export function memoryTools(db: DurableObjectSqliteDatabase) {
+export function memoryTools(db: SqliteDatabase) {
 	const sql: Sql = sqlOn(db);
 
 	return [
@@ -170,9 +170,9 @@ export function memoryTools(db: DurableObjectSqliteDatabase) {
 				});
 				try {
 					return json(await search(query));
-				} catch (error) {
-					if (!String(error).includes("fts5")) throw error;
-					// Terms such as handles and URLs are FTS5 syntax errors unquoted; match each as a phrase.
+				} catch {
+					// FTS5 rejects unquoted terms with punctuation, such as handles, URLs and hyphenated words, with
+					// errors that do not always name fts5 ("no such column: block" for cut-block); match each as a phrase.
 					const quoted = query
 						.split(/\s+/)
 						.filter(Boolean)
