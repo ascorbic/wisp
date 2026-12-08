@@ -3,6 +3,7 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { sqlOn, type Sql } from "../db.js";
+import { toDid, toDidUri, type ResolveHandle } from "./actor.js";
 import { json, toolError } from "./result.js";
 
 interface User {
@@ -69,19 +70,32 @@ function rowKey(api: ToolExecutionApi, context: Context): Promise<string> {
 	return api.memo("row", crypto.randomUUID(), context);
 }
 
-export function memoryTools(db: SqliteDatabase) {
+export function memoryTools(db: SqliteDatabase, resolveHandle: ResolveHandle) {
 	const sql: Sql = sqlOn(db);
+
+	/** A resolution memoized in the call's task, so a rerun call acts on what it resolved the first time. */
+	async function resolvedOnce(
+		name: string,
+		resolve: () => Promise<string>,
+		api: ToolExecutionApi,
+		context: Context,
+	): Promise<string> {
+		const known = await api.memo<string>(name, context);
+		if (known !== undefined) return known;
+		return api.memo(name, await resolve(), context);
+	}
 
 	return [
 		defineTool({
 			name: "get_user",
 			description:
 				"Look up a user in your memory — your private notes, relationship tier, and interaction history. Use before responding to someone you may have talked to before. Use get_profile to fetch their public Bluesky profile, and get_self to look up yourself.",
-			parameters: obj({ did: str({ description: "The user's DID" }) }),
+			parameters: obj({ did: str({ description: "The user's DID or handle" }) }),
 			replay: "safe",
-			async execute({ did }) {
+			async execute({ did: actor }) {
+				const did = await toDid(actor, resolveHandle);
 				const [user] = await sql<User>`SELECT * FROM users WHERE did = ${did}`;
-				if (!user) return json({ found: false });
+				if (!user) return json({ found: false, did });
 				const recentInteractions = await db.all<Interaction>(
 					`SELECT ${INTERACTION_COLUMNS} FROM interactions WHERE user_did = ? ORDER BY created_at DESC LIMIT 20`,
 					did,
@@ -99,15 +113,20 @@ export function memoryTools(db: SqliteDatabase) {
 			description:
 				"Update your private notes about a known user. Write what you've learned about them in natural language. Replaces the previous notes.",
 			parameters: obj({
-				did: str({ description: "The user's DID" }),
+				did: str({ description: "The user's DID or handle" }),
 				notes: str({
 					description: "Your notes about this person — observations, context, preferences",
 				}),
 			}),
 			replay: "safe",
-			async execute({ did, notes }) {
-				await sql`UPDATE users SET profile = ${notes} WHERE did = ${did}`;
-				return json({ updated: true });
+			async execute({ did: actor, notes }, api, context) {
+				const did = await resolvedOnce("did", () => toDid(actor, resolveHandle), api, context);
+				const changed = await db.runCounted(
+					"UPDATE users SET profile = ? WHERE did = ?",
+					notes,
+					did,
+				);
+				return json({ updated: changed > 0, did });
 			},
 		}),
 
@@ -116,13 +135,14 @@ export function memoryTools(db: SqliteDatabase) {
 			description:
 				"Update a user's relationship tier. Use tiers you define in your norms (e.g. friend, acquaintance, stranger).",
 			parameters: obj({
-				did: str({ description: "The user's DID" }),
+				did: str({ description: "The user's DID or handle" }),
 				tier: str({ description: "Relationship tier" }),
 			}),
 			replay: "safe",
-			async execute({ did, tier }) {
-				await sql`UPDATE users SET tier = ${tier} WHERE did = ${did}`;
-				return json({ updated: true });
+			async execute({ did: actor, tier }, api, context) {
+				const did = await resolvedOnce("did", () => toDid(actor, resolveHandle), api, context);
+				const changed = await db.runCounted("UPDATE users SET tier = ? WHERE did = ?", tier, did);
+				return json({ updated: changed > 0, did });
 			},
 		}),
 
@@ -130,16 +150,20 @@ export function memoryTools(db: SqliteDatabase) {
 			name: "log_interaction",
 			description: "Record an interaction with a user. Call this after each meaningful exchange.",
 			parameters: obj({
-				user_did: str({ description: "The user's DID" }),
+				user_did: str({ description: "The user's DID or handle" }),
 				direction: oneOf(["inbound", "outbound"], { description: "Direction of the interaction" }),
 				type: oneOf(["mention", "reply", "like", "follow", "dm"], {
 					description: "Type of interaction",
 				}),
-				uri: opt(str({ description: "AT URI of the relevant record" })),
+				uri: opt(str({ description: "AT URI of the relevant record (with a DID or a handle)" })),
 				summary: str({ description: "One-line summary of the interaction" }),
 			}),
 			replay: "safe",
-			async execute({ user_did, direction, type, uri, summary }, api, context) {
+			async execute({ user_did: actor, direction, type, uri, summary }, api, context) {
+				const user_did = await resolvedOnce("did", () => toDid(actor, resolveHandle), api, context);
+				const recordUri = uri
+					? await resolvedOnce("uri", () => toDidUri(uri, resolveHandle), api, context)
+					: null;
 				const toolCall = await rowKey(api, context);
 				await db.transaction(async (tx) => {
 					const sql = sqlOn(tx);
@@ -152,9 +176,9 @@ export function memoryTools(db: SqliteDatabase) {
 					await sql`UPDATE users SET last_seen = ${now}, interaction_count = interaction_count + 1
 						WHERE did = ${user_did}`;
 					await sql`INSERT INTO interactions (user_did, direction, type, uri, summary, created_at, tool_call)
-						VALUES (${user_did}, ${direction}, ${type}, ${uri ?? null}, ${summary}, ${now}, ${toolCall})`;
+						VALUES (${user_did}, ${direction}, ${type}, ${recordUri}, ${summary}, ${now}, ${toolCall})`;
 				});
-				return json({ logged: true });
+				return json({ logged: true, user_did });
 			},
 		}),
 
@@ -164,7 +188,7 @@ export function memoryTools(db: SqliteDatabase) {
 				"Fix an interaction you logged wrongly: move it to the right user, or change its summary, type or direction. Interaction ids are in get_user's recentInteractions.",
 			parameters: obj({
 				id: int({ description: "The interaction's id" }),
-				user_did: opt(str({ description: "The DID of the user it was actually with" })),
+				user_did: opt(str({ description: "The DID or handle of the user it was actually with" })),
 				direction: opt(
 					oneOf(["inbound", "outbound"], { description: "Direction of the interaction" }),
 				),
@@ -176,8 +200,14 @@ export function memoryTools(db: SqliteDatabase) {
 				summary: opt(str({ description: "One-line summary of the interaction" })),
 			}),
 			replay: "safe",
-			async execute({ id, user_did: givenDid, direction, type, summary: givenSummary }) {
-				const user_did = givenDid || undefined;
+			async execute(
+				{ id, user_did: givenDid, direction, type, summary: givenSummary },
+				api,
+				context,
+			) {
+				const user_did = givenDid
+					? await resolvedOnce("did", () => toDid(givenDid, resolveHandle), api, context)
+					: undefined;
 				const summary = givenSummary || undefined;
 				const interaction = await db.transaction(async (tx) => {
 					const sql = sqlOn(tx);

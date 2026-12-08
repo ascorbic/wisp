@@ -13,12 +13,29 @@ const BOB = "did:plc:bob";
 
 let db: NodeSqliteDatabase;
 
-const api = {
-	memo: async (_name: string, candidate: unknown) => candidate,
-} as unknown as ToolExecutionApi;
+const HANDLES: Record<string, string> = { "alice.test": ALICE, "bob.test": BOB };
+let handles = { ...HANDLES };
 
-async function call(name: string, args: Record<string, unknown>) {
-	const tool = memoryTools(db).find((candidate) => candidate.name === name)!;
+const resolveHandle = async (handle: string) => handles[handle];
+
+function tools() {
+	return memoryTools(db, resolveHandle);
+}
+
+/** The memos of one tool call, which Pi keeps across a rerun of that call. */
+function callApi(): ToolExecutionApi {
+	const memos = new Map<string, unknown>();
+	return {
+		memo: async (name: string, ...rest: unknown[]) => {
+			if (rest.length === 1) return memos.get(name);
+			if (!memos.has(name)) memos.set(name, rest[0]);
+			return memos.get(name);
+		},
+	} as unknown as ToolExecutionApi;
+}
+
+async function call(name: string, args: Record<string, unknown>, api = callApi()) {
+	const tool = tools().find((candidate) => candidate.name === name)!;
 	const result = await tool.execute(args as never, api, {} as Context);
 	const [block] = (result as { output: Array<{ text: string }> }).output;
 	return JSON.parse(block!.text);
@@ -44,6 +61,7 @@ async function addUser(did: string, interactionCount: number, lastSeen: number) 
 }
 
 beforeEach(async () => {
+	handles = { ...HANDLES };
 	db = new NodeSqliteDatabase(new DatabaseSync(":memory:"));
 	await migrate(db);
 });
@@ -191,6 +209,102 @@ describe("recentOutbound", () => {
 	});
 });
 
+describe("handles", () => {
+	it("looks a user up by handle", async () => {
+		await addUser(ALICE, 1, T0);
+		const result = await call("get_user", { did: "@alice.test" });
+		expect(result).toMatchObject({ found: true, user: { did: ALICE } });
+	});
+
+	it("reports the DID of a handle it has no memory of", async () => {
+		const result = await call("get_user", { did: "bob.test" });
+		expect(result).toEqual({ found: false, did: BOB });
+	});
+
+	it("explains a handle that does not resolve", async () => {
+		const tool = tools().find((candidate) => candidate.name === "get_user")!;
+		await expect(
+			tool.execute({ did: "nobody.test" } as never, callApi(), {} as Context),
+		).rejects.toThrow("No account has the handle nobody.test");
+	});
+
+	it("logs an interaction, notes and tier against a handle's DID", async () => {
+		await call("log_interaction", {
+			user_did: "alice.test",
+			direction: "inbound",
+			type: "reply",
+			uri: "at://alice.test/app.bsky.feed.post/3abc",
+			summary: "Said hello",
+		});
+		await call("update_user_notes", { did: "alice.test", notes: "Likes lichen" });
+		await call("set_user_tier", { did: "alice.test", tier: "friend" });
+		const result = await call("get_user", { did: ALICE });
+		expect(result.user).toMatchObject({
+			profile: "Likes lichen",
+			tier: "friend",
+			interaction_count: 1,
+		});
+		expect(result.recentInteractions[0]).toMatchObject({
+			user_did: ALICE,
+			uri: `at://${ALICE}/app.bsky.feed.post/3abc`,
+			summary: "Said hello",
+		});
+	});
+
+	it("reports notes and tier for a user it has no row for as not updated", async () => {
+		expect(await call("update_user_notes", { did: "bob.test", notes: "x" })).toEqual({
+			updated: false,
+			did: BOB,
+		});
+		expect(await call("set_user_tier", { did: BOB, tier: "friend" })).toEqual({
+			updated: false,
+			did: BOB,
+		});
+	});
+
+	it("keeps acting on the first DID when a rerun call's handle now resolves elsewhere", async () => {
+		await addUser(ALICE, 1, T0);
+		await addUser(BOB, 1, T0);
+		const api = callApi();
+		await call("update_user_notes", { did: "alice.test", notes: "Likes lichen" }, api);
+		handles["alice.test"] = BOB;
+		await call("update_user_notes", { did: "alice.test", notes: "Likes lichen" }, api);
+		expect((await call("get_user", { did: BOB })).user.profile).toBeNull();
+	});
+
+	it("logs a rerun call once even when the handle no longer resolves", async () => {
+		const api = callApi();
+		const args = {
+			user_did: "alice.test",
+			direction: "inbound",
+			type: "reply",
+			summary: "Said hello",
+		};
+		await call("log_interaction", args, api);
+		delete handles["alice.test"];
+		expect(await call("log_interaction", args, api)).toEqual({ logged: true, user_did: ALICE });
+		const [{ total }] = await db.all<{ total: number }>(
+			"SELECT COUNT(*) AS total FROM interactions",
+		);
+		expect(total).toBe(1);
+	});
+
+	it("moves an interaction to a user given by handle", async () => {
+		await addUser(ALICE, 1, T0);
+		await db.run(
+			"INSERT INTO interactions (user_did, direction, type, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+			ALICE,
+			"inbound",
+			"reply",
+			"Said hello",
+			T0,
+		);
+		const [{ id }] = await db.all<{ id: number }>("SELECT id FROM interactions");
+		const result = await call("correct_interaction", { id, user_did: "bob.test" });
+		expect(result.interaction.user_did).toBe(BOB);
+	});
+});
+
 describe("timestamps", () => {
 	it("shows user and interaction times as ISO UTC", async () => {
 		await addUser(ALICE, 1, T0);
@@ -300,8 +414,12 @@ describe("correct_interaction", () => {
 	});
 
 	it("reports an interaction that does not exist", async () => {
-		const tool = memoryTools(db).find((candidate) => candidate.name === "correct_interaction")!;
-		const result = (await tool.execute({ id: 999, summary: "x" } as never, api, {} as Context)) as {
+		const tool = tools().find((candidate) => candidate.name === "correct_interaction")!;
+		const result = (await tool.execute(
+			{ id: 999, summary: "x" } as never,
+			callApi(),
+			{} as Context,
+		)) as {
 			isError?: boolean;
 			output: Array<{ text: string }>;
 		};

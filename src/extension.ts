@@ -11,7 +11,7 @@ import type { Bluesky } from "./bluesky.js";
 import { compactionHook } from "./compaction.js";
 import { getState, sqlOn } from "./db.js";
 import { formatRunStatus, GUIDELINES } from "./prompt.js";
-import { blueskyTools } from "./tools/bluesky.js";
+import { blueskyTools, resolveHandle } from "./tools/bluesky.js";
 import { identityTools } from "./tools/identity.js";
 import { memoryTools } from "./tools/memory.js";
 
@@ -40,7 +40,7 @@ export function wispExtension(
 ): Extension {
 	const sql = sqlOn(db);
 	const tools: ToolRegistration[] = [
-		...memoryTools(db),
+		...memoryTools(db, resolveHandle),
 		...identityTools(sql),
 		...blueskyTools(bluesky, sql),
 	];

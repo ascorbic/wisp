@@ -12,6 +12,7 @@ import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str, unknown, map } from "@earendil-works/pi-schema";
 import type { Bluesky } from "../bluesky.js";
 import { setState, type Sql } from "../db.js";
+import { toDid, toDidUri } from "./actor.js";
 import { recentOutbound } from "./memory.js";
 import { json, toolError } from "./result.js";
 import { replyRefs } from "./thread.js";
@@ -21,7 +22,7 @@ const POST_MAX_GRAPHEMES = 300;
 const strongRef = (description: string) =>
 	obj(
 		{
-			uri: str({ description: "AT URI of the record" }),
+			uri: str({ description: "AT URI of the record (with a DID or a handle)" }),
 			cid: str({ description: "CID of the record" }),
 		},
 		{ description },
@@ -110,19 +111,23 @@ function tooLong(text: string): string | undefined {
 	return `Not posted: the text is ${count} characters and Bluesky allows ${POST_MAX_GRAPHEMES}. Cut at least ${count - POST_MAX_GRAPHEMES} characters and try again.`;
 }
 
-/** Resolve a handle to a DID. */
-async function resolveHandle(handle: string): Promise<string> {
+/**
+ * The DID whose verified handle is `handle`. The AppView's getProfile reports a handle only once the DID document
+ * claims it back; com.atproto.identity.resolveHandle does not check that.
+ */
+export async function resolveHandle(handle: string): Promise<string | undefined> {
 	const res = await fetch(
-		`https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
+		`https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(handle)}`,
 	);
-	if (!res.ok) throw new Error(`Failed to resolve handle: ${handle}`);
-	const data = (await res.json()) as { did: string };
-	return data.did;
+	if (res.status === 400) return undefined;
+	if (!res.ok) throw new Error(`the AppView answered ${res.status}`);
+	const profile = (await res.json()) as { did: string; handle: string };
+	return profile.handle === handle ? profile.did : undefined;
 }
 
-/** Fetch a DID document and extract the PDS endpoint. */
-async function resolvePds(actor: string): Promise<string> {
-	const did = actor.startsWith("did:") ? actor : await resolveHandle(actor);
+/** The actor's DID and the PDS endpoint from its DID document. */
+async function resolvePds(actor: string): Promise<{ did: string; pds: string }> {
+	const did = await toDid(actor, resolveHandle);
 	const res = await fetch(
 		did.startsWith("did:web:")
 			? `https://${decodeURIComponent(did.slice("did:web:".length))}/.well-known/did.json`
@@ -132,7 +137,7 @@ async function resolvePds(actor: string): Promise<string> {
 	const doc = (await res.json()) as DidDocument;
 	const pds = getPdsEndpoint(doc);
 	if (!pds) throw new Error(`No PDS found for ${did}`);
-	return pds;
+	return { did, pds };
 }
 
 /** Make a getRecord call directly to a user's PDS. */
@@ -141,9 +146,9 @@ async function getRecordFromPds(
 	collection: string,
 	rkey: string,
 ): Promise<{ uri: string; cid?: string; value: unknown }> {
-	const pds = await resolvePds(actor);
+	const { did, pds } = await resolvePds(actor);
 	const params = new URLSearchParams({
-		repo: actor,
+		repo: did,
 		collection,
 		rkey,
 	});
@@ -161,8 +166,7 @@ export async function listRecordsFromPds(
 	collection: string,
 	options: { limit: number; cursor?: string; reverse?: boolean },
 ): Promise<{ records: Array<{ uri: string; cid: string; value: unknown }>; cursor?: string }> {
-	const pds = await resolvePds(repo);
-	const did = repo.startsWith("did:") ? repo : await resolveHandle(repo);
+	const { did, pds } = await resolvePds(repo);
 	const params = new URLSearchParams({ repo: did, collection, limit: String(options.limit) });
 	if (options.cursor) params.set("cursor", options.cursor);
 	if (options.reverse) params.set("reverse", "true");
@@ -253,7 +257,9 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 				"Reply to a post. Give the AT URI of the post you're replying to; the thread it belongs to is looked up for you.",
 			parameters: obj({
 				text: str({ description: `Reply text, at most ${POST_MAX_GRAPHEMES} characters` }),
-				parent: str({ description: "AT URI of the post you're replying to" }),
+				parent: str({
+					description: "AT URI of the post you're replying to (with a DID or a handle)",
+				}),
 				raw: opt(bool({ description: "Skip auto-linking mentions/URLs/hashtags. Default false." })),
 			}),
 			replay: "safe",
@@ -263,7 +269,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					bsky,
 					"app.bsky.feed.post",
 					async () => {
-						const parsed = parseCanonicalResourceUri(parentUri);
+						const parsed = parseCanonicalResourceUri(await toDidUri(parentUri, resolveHandle));
 						if (!parsed.ok || parsed.value.collection !== "app.bsky.feed.post") {
 							throw new Error(
 								`Not replied: ${parentUri} is not the AT URI of a post (at://<did>/app.bsky.feed.post/<rkey>).`,
@@ -338,11 +344,14 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 				const { uri } = await createOnce(
 					await bluesky(),
 					"app.bsky.feed.like",
-					{
+					async () => ({
 						$type: "app.bsky.feed.like",
-						subject: { uri: subject.uri as ResourceUri, cid: subject.cid },
+						subject: {
+							uri: (await toDidUri(subject.uri, resolveHandle)) as ResourceUri,
+							cid: subject.cid,
+						},
 						createdAt: new Date().toISOString(),
-					},
+					}),
 					api,
 					context,
 				);
@@ -353,17 +362,17 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 		defineTool({
 			name: "follow",
 			description: "Follow a user.",
-			parameters: obj({ subject: str({ description: "DID of the user to follow" }) }),
+			parameters: obj({ subject: str({ description: "DID or handle of the user to follow" }) }),
 			replay: "safe",
 			async execute({ subject }, api, context) {
 				const { uri } = await createOnce(
 					await bluesky(),
 					"app.bsky.graph.follow",
-					{
+					async () => ({
 						$type: "app.bsky.graph.follow",
-						subject: subject as Did,
+						subject: (await toDid(subject, resolveHandle)) as Did,
 						createdAt: new Date().toISOString(),
-					},
+					}),
 					api,
 					context,
 				);
@@ -391,17 +400,17 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 			name: "block",
 			description:
 				"Block a user. This is irreversible from the agent's perspective — DM admin for approval first.",
-			parameters: obj({ subject: str({ description: "DID of the user to block" }) }),
+			parameters: obj({ subject: str({ description: "DID or handle of the user to block" }) }),
 			replay: "safe",
 			async execute({ subject }, api, context) {
 				const { uri } = await createOnce(
 					await bluesky(),
 					"app.bsky.graph.block",
-					{
+					async () => ({
 						$type: "app.bsky.graph.block",
-						subject: subject as Did,
+						subject: (await toDid(subject, resolveHandle)) as Did,
 						createdAt: new Date().toISOString(),
-					},
+					}),
 					api,
 					context,
 				);
@@ -499,7 +508,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 				const { rpc } = await bluesky();
 				const result = await ok(
 					rpc.get("app.bsky.actor.getProfile", {
-						params: { actor: actor as Did },
+						params: { actor: actor.trim().replace(/^@/, "") as Did },
 						headers: {
 							"atproto-accept-labelers": "did:plc:saslbwamakedc4h6c5bmshvz",
 						},
@@ -575,7 +584,15 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 				const { rpc } = await bluesky();
 				const result = await ok(
 					rpc.get("app.bsky.feed.searchPosts", {
-						params: { q, author: author as Did | undefined, sort, since, until, tag, limit },
+						params: {
+							q,
+							author: author?.trim().replace(/^@/, "") as Did | undefined,
+							sort,
+							since,
+							until,
+							tag,
+							limit,
+						},
 					}),
 				);
 				return json({
@@ -688,8 +705,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 			parameters: obj({ repo: str({ description: "Handle or DID of the repo" }) }),
 			replay: "safe",
 			async execute({ repo }) {
-				const pds = await resolvePds(repo);
-				const did = repo.startsWith("did:") ? repo : await resolveHandle(repo);
+				const { did, pds } = await resolvePds(repo);
 				const res = await fetch(
 					`${pds}/xrpc/com.atproto.repo.describeRepo?repo=${encodeURIComponent(did)}`,
 				);
