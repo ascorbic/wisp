@@ -71,8 +71,9 @@ export class Wisp extends DurableObject<Env> {
 	private readonly readSql = readSqlOn(this.ctx.storage);
 	private readonly ai = createAI({ binding: this.env.AI, id: this.env.CF_AIG_GATEWAY_ID });
 	private readonly model = this.ai(this.env.MODEL);
-	/** GLM-5.3 at default reasoning spends most of a summary's output budget thinking, and can exhaust it. */
-	private readonly summaryModel = this.ai(this.env.MODEL, { reasoningEffort: "low" });
+	private readonly summaryModel = this.ai("@cf/deepseek-ai/deepseek-v4.1-flash-1017", {
+		reasoningEffort: "low",
+	});
 	private readonly models = (() => {
 		const models = createModels();
 		models.setProvider(this.ai.provider);
