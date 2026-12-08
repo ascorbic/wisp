@@ -70,7 +70,7 @@ export class Wisp extends DurableObject<Env> {
 			const models = createModels();
 			models.setProvider(this.ai.provider);
 			const registry = createRegistry();
-			registry.install(wispExtension(this.db, bluesky));
+			registry.install(wispExtension(this.db, bluesky, this.model));
 			return Harness.open(
 				storage,
 				instrument({

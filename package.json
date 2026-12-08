@@ -6,7 +6,8 @@
 		"dev": "wrangler dev",
 		"deploy": "wrangler deploy",
 		"types": "wrangler types",
-		"fmt": "oxfmt src/"
+		"fmt": "oxfmt src/",
+		"test": "vitest run"
 	},
 	"dependencies": {
 		"@atcute/atproto": "^3.1.10",
@@ -27,6 +28,7 @@
 		"@types/node": "^25.2.2",
 		"oxfmt": "^0.41.0",
 		"typescript": "^5.7.0",
+		"vitest": "^5.1.2",
 		"wrangler": "^4.172.0"
 	}
 }

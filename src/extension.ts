@@ -1,4 +1,5 @@
 import type { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	defineExtension,
 	LiveDoc,
@@ -7,6 +8,7 @@ import {
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { Bluesky } from "./bluesky.js";
+import { compactionHook } from "./compaction.js";
 import { getState, sqlOn } from "./db.js";
 import { formatRunStatus, GUIDELINES } from "./prompt.js";
 import { blueskyTools } from "./tools/bluesky.js";
@@ -34,6 +36,7 @@ function logged(tool: ToolRegistration): ToolRegistration {
 export function wispExtension(
 	db: DurableObjectSqliteDatabase,
 	bluesky: () => Promise<Bluesky>,
+	model: Model<Api>,
 ): Extension {
 	const sql = sqlOn(db);
 	const tools: ToolRegistration[] = [
@@ -45,6 +48,7 @@ export function wispExtension(
 	return defineExtension({
 		name: "wisp",
 		tools: tools.map(logged),
+		hooks: [compactionHook(model)],
 		sections: [
 			section("identity", async () => getState(sql, "identity")),
 			section("norms", async () => (await getState(sql, "norms")) || undefined),
