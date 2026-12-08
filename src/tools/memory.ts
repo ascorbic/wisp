@@ -55,6 +55,13 @@ function readable<T extends object>(row: T): T {
 
 const INTERACTION_COLUMNS = "id, user_did, direction, type, uri, summary, created_at";
 
+/** Wisp's most recent outbound interactions with anyone, newest first. */
+export async function recentOutbound(sql: Sql, limit: number): Promise<Interaction[]> {
+	const rows = await sql<Interaction>`SELECT id, user_did, direction, type, uri, summary, created_at
+		FROM interactions WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT ${limit}`;
+	return rows.map(readable);
+}
+
 /**
  * The row's dedupe key, memoized in the call's task so a call rerun after a restart finds the row it already wrote.
  */
@@ -69,7 +76,7 @@ export function memoryTools(db: SqliteDatabase) {
 		defineTool({
 			name: "get_user",
 			description:
-				"Look up a user in your memory — your private notes, relationship tier, and interaction history. Use before responding to someone you may have talked to before. Use get_profile to fetch their public Bluesky profile.",
+				"Look up a user in your memory — your private notes, relationship tier, and interaction history. Use before responding to someone you may have talked to before. Use get_profile to fetch their public Bluesky profile, and get_self to look up yourself.",
 			parameters: obj({ did: str({ description: "The user's DID" }) }),
 			replay: "safe",
 			async execute({ did }) {
@@ -223,11 +230,14 @@ export function memoryTools(db: SqliteDatabase) {
 		defineTool({
 			name: "search_memory",
 			description:
-				"Full-text search across your notes on users and your journal entries, however old. Journal matches come back best match first unless you choose newest or oldest; page through them with offset.",
+				"Full-text search across your notes on users and your journal entries, however old. Users come back with an excerpt of your notes around the match (get_user has the full notes). Journal matches come back best match first unless you choose newest or oldest; page through them with offset.",
 			parameters: obj({
 				query: str({
 					description: "Search terms (SQLite FTS5 syntax: OR and NOT must be uppercase)",
 				}),
+				users_limit: opt(
+					int({ minimum: 0, maximum: 50, description: "Max users (default 10; 0 for none)" }),
+				),
 				order_by: opt(
 					oneOf(["relevance", "newest", "oldest"], {
 						description: "Order of journal matches (default relevance)",
@@ -241,7 +251,7 @@ export function memoryTools(db: SqliteDatabase) {
 				),
 			}),
 			replay: "safe",
-			async execute({ query, order_by = "relevance", limit = 10, offset = 0 }) {
+			async execute({ query, users_limit = 10, order_by = "relevance", limit = 10, offset = 0 }) {
 				// order_by picks one of three fixed clauses, checked by the schema; ORDER BY cannot be bound.
 				const order = {
 					relevance: "f.rank, j.id",
@@ -249,11 +259,15 @@ export function memoryTools(db: SqliteDatabase) {
 					oldest: "j.created_at ASC, j.id ASC",
 				}[order_by];
 				const search = async (match: string) => {
-					const users = await sql<
-						Pick<User, "did" | "handle" | "profile">
-					>`SELECT u.did, u.handle, u.profile
+					// Column 1 of users_fts is the notes (users.profile).
+					const users = await sql<{
+						did: string;
+						handle: string | null;
+						notes_excerpt: string | null;
+					}>`
+						SELECT u.did, u.handle, snippet(users_fts, 1, '', '', '…', 48) AS notes_excerpt
 						FROM users_fts f JOIN users u ON f.rowid = u.rowid WHERE users_fts MATCH ${match}
-						ORDER BY f.rank LIMIT 10`;
+						ORDER BY f.rank LIMIT ${users_limit}`;
 					const journal = await db.all<JournalEntry>(
 						`SELECT j.id, j.topic, j.content, j.created_at
 						FROM journal_fts f JOIN journal j ON f.rowid = j.rowid WHERE journal_fts MATCH ?

@@ -4,7 +4,8 @@ import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { beforeEach, describe, expect, it } from "vitest";
 import { migrate } from "../schema.js";
-import { memoryTools } from "./memory.js";
+import { sqlOn } from "../db.js";
+import { memoryTools, recentOutbound } from "./memory.js";
 
 const T0 = Date.UTC(2026, 11, 8, 12, 0, 0);
 const ALICE = "did:plc:alice";
@@ -130,6 +131,64 @@ describe("search_memory", () => {
 	function search(query: string) {
 		return call("search_memory", { query });
 	}
+});
+
+describe("search_memory users", () => {
+	const notes = `${"Met at a tidepool meetup. ".repeat(40)}Writes about lichen. ${"Likes long walks. ".repeat(40)}`;
+
+	beforeEach(async () => {
+		for (let i = 1; i <= 4; i++) {
+			await addUser(`did:plc:user${i}`, 1, T0);
+			await db.run(
+				"UPDATE users SET handle = ?, profile = ? WHERE did = ?",
+				`user${i}.test`,
+				notes,
+				`did:plc:user${i}`,
+			);
+		}
+	});
+
+	it("returns an excerpt of the notes around the match", async () => {
+		const result = await call("search_memory", { query: "lichen" });
+		const [first] = result.users;
+		expect(first).toMatchObject({ handle: expect.stringMatching(/^user\d\.test$/) });
+		expect(first).not.toHaveProperty("profile");
+		expect(first.notes_excerpt).toContain("lichen");
+		expect(first.notes_excerpt.length).toBeLessThan(notes.length / 4);
+	});
+
+	it("limits the users returned", async () => {
+		const two = await call("search_memory", { query: "lichen", users_limit: 2 });
+		const none = await call("search_memory", { query: "lichen", users_limit: 0 });
+		expect(two.users).toHaveLength(2);
+		expect(none.users).toEqual([]);
+	});
+});
+
+describe("recentOutbound", () => {
+	it("lists outbound interactions across users, newest first, with UTC times", async () => {
+		await addUser(ALICE, 1, T0);
+		await addUser(BOB, 2, T0);
+		for (const [did, direction, at] of [
+			[ALICE, "outbound", T0],
+			[BOB, "inbound", T0 + 1000],
+			[BOB, "outbound", T0 + 2000],
+		] as const) {
+			await db.run(
+				"INSERT INTO interactions (user_did, direction, type, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+				did,
+				direction,
+				"reply",
+				`${direction} with ${did}`,
+				at,
+			);
+		}
+		const rows = await recentOutbound(sqlOn(db), 10);
+		expect(rows.map((row) => [row.user_did, row.created_at])).toEqual([
+			[BOB, "2026-12-08T12:00:02.000Z"],
+			[ALICE, "2026-12-08T12:00:00.000Z"],
+		]);
+	});
 });
 
 describe("timestamps", () => {

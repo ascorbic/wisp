@@ -12,6 +12,7 @@ import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str, unknown, map } from "@earendil-works/pi-schema";
 import type { Bluesky } from "../bluesky.js";
 import { setState, type Sql } from "../db.js";
+import { recentOutbound } from "./memory.js";
 import { json, toolError } from "./result.js";
 import { replyRefs } from "./thread.js";
 
@@ -446,6 +447,45 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					}),
 				);
 				return json(result.thread);
+			},
+		}),
+
+		defineTool({
+			name: "get_self",
+			description:
+				"Look at yourself as you are now: your Bluesky profile, your latest posts and replies from your own repo, and your latest outbound interactions from memory.",
+			parameters: obj({}),
+			replay: "safe",
+			async execute() {
+				const { rpc, did } = await bluesky();
+				const [profile, posts, outbound] = await Promise.all([
+					ok(rpc.get("app.bsky.actor.getProfile", { params: { actor: did } })),
+					listRecordsFromPds(did, "app.bsky.feed.post", { limit: 10 }),
+					recentOutbound(sql, 20),
+				]);
+				return json({
+					did,
+					handle: profile.handle,
+					displayName: profile.displayName,
+					description: profile.description,
+					followersCount: profile.followersCount,
+					followsCount: profile.followsCount,
+					postsCount: profile.postsCount,
+					recentPosts: posts.records.map(({ uri, value }) => {
+						const post = value as {
+							text?: string;
+							createdAt?: string;
+							reply?: { parent?: { uri?: string } };
+						};
+						return {
+							uri,
+							text: post.text,
+							createdAt: post.createdAt,
+							replyTo: post.reply?.parent?.uri,
+						};
+					}),
+					recentOutbound: outbound,
+				});
 			},
 		}),
 
