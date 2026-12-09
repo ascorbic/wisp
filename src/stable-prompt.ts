@@ -72,7 +72,7 @@ export function contextTokens(messages: readonly Message[]): number {
 
 /**
  * Sends section changes as update messages, and the run's tool round and context size as a last message that only that
- * request sees. `compactAt` is the context size at which Pi summarizes older history, when it does.
+ * request sees. `compactAt` is the context size at which Pi starts summarizing older history, when it does.
  */
 export function stablePromptHook(compactAt?: number): HookRegistration {
 	return hook(GenerationTask, {

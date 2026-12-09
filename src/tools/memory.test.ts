@@ -535,6 +535,12 @@ describe("update_note", () => {
 		expect(notes[0]).toMatchObject({ topic: "queue v2", content: "c" });
 	});
 
+	it("keeps the topic when given an empty one", async () => {
+		await call("update_note", { id: 1, content: "c", topic: "" });
+		const { notes } = await call("get_notes_to_self", {});
+		expect(notes[0]).toMatchObject({ topic: "queue", content: "c" });
+	});
+
 	it("reports a note that doesn't exist", async () => {
 		const tool = tools().find((candidate) => candidate.name === "update_note")!;
 		const result = await tool.execute({ id: 99, content: "x" } as never, callApi(), {} as Context);

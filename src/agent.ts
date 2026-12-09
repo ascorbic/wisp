@@ -48,6 +48,8 @@ const MAX_TURNS = 24;
 /** Context size the session compacts at, whatever the model's window. */
 const CONTEXT_BUDGET_TOKENS = 150_000;
 const KEEP_RECENT_TOKENS = 50_000;
+/** How far below the budget Pi starts summarizing in the background, while runs continue. */
+const BACKGROUND_COMPACTION_TOKENS = 32_768;
 
 const RATE_LIMIT_PER_DID_WINDOW = 10 * 60 * 1_000;
 const RATE_LIMIT_PER_DID_MAX = 10;
@@ -84,7 +86,8 @@ export class Wisp extends DurableObject<Env> {
 		harness: ({ storage, context, instrument }) => {
 			const registry = createRegistry();
 			const limits = this.contextLimits();
-			const compactAt = limits && limits.contextWindow - limits.reserveTokens;
+			const compactAt =
+				limits && limits.contextWindow - limits.reserveTokens - BACKGROUND_COMPACTION_TOKENS;
 			registry.install(wispExtension(this.db, bluesky, this.summaryModel, compactAt));
 			return Harness.open(
 				storage,
@@ -149,6 +152,7 @@ export class Wisp extends DurableObject<Env> {
 			afterFailedRun: "continue",
 			compaction: {
 				keepRecentTokens: KEEP_RECENT_TOKENS,
+				backgroundTokens: BACKGROUND_COMPACTION_TOKENS,
 				...(limits && {
 					modelOverrides: {
 						[`${this.model.provider}/${this.model.id}`]: {

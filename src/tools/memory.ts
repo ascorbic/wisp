@@ -454,7 +454,7 @@ export function memoryTools(db: SqliteDatabase, resolveHandle: ResolveHandle) {
 			replay: "safe",
 			async execute({ id, content, topic }) {
 				const [note] = await sql<{ id: number }>`UPDATE notes_to_self
-					SET content = ${content}, topic = COALESCE(${topic ?? null}, topic)
+					SET content = ${content}, topic = COALESCE(${topic || null}, topic)
 					WHERE id = ${id} RETURNING id`;
 				if (!note) return toolError(`No note has id ${id}.`);
 				return json({ updated: true });
