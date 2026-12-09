@@ -428,7 +428,6 @@ export class Wisp extends DurableObject<Env> {
 				indexedAt: record.createdAt,
 				repostedBy:
 					reason?.$type === "app.bsky.feed.defs#reasonRepost" ? reason.by?.handle : undefined,
-				labels: labelNames(p.labels, p.author.did),
 				authorLabels: labelNames(p.author.labels, p.author.did),
 			};
 		});

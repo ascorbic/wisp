@@ -202,7 +202,6 @@ function formatFeedItem(item: {
 		likeCount?: number;
 		replyCount?: number;
 		repostCount?: number;
-		labels?: Label[];
 	};
 	const result: Record<string, unknown> = {
 		uri: p.uri,
@@ -214,7 +213,6 @@ function formatFeedItem(item: {
 			labels: labelNames(p.author.labels, p.author.did),
 		},
 		text: p.record.text,
-		labels: labelNames(p.labels, p.author.did),
 		likeCount: p.likeCount,
 		replyCount: p.replyCount,
 		repostCount: p.repostCount,
@@ -667,7 +665,6 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 							labels: labelNames(p.author.labels, p.author.did),
 						},
 						text: (p.record as { text?: string }).text,
-						labels: labelNames(p.labels, p.author.did),
 						likeCount: p.likeCount,
 						replyCount: p.replyCount,
 						repostCount: p.repostCount,

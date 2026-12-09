@@ -233,7 +233,6 @@ export interface TimelinePost {
 	repostCount?: number;
 	repostedBy?: string;
 	indexedAt?: string;
-	labels?: string[];
 	authorLabels?: string[];
 }
 
@@ -257,11 +256,10 @@ export function buildTimelineCheckPrompt(posts: TimelinePost[]): string {
 				.filter(Boolean)
 				.join(", ");
 			const repost = p.repostedBy ? ` (reposted by ${p.repostedBy})` : "";
-			const labels = p.labels?.length ? ` labels="${p.labels.join(",")}"` : "";
 			const authorLabels = p.authorLabels?.length
 				? ` author-labels="${p.authorLabels.join(",")}"`
 				: "";
-			return `<post uri="${p.uri}" cid="${p.cid}" author-did="${p.author.did}"${labels}${authorLabels}${repost}>
+			return `<post uri="${p.uri}" cid="${p.cid}" author-did="${p.author.did}"${authorLabels}${repost}>
 @${author}${stats ? ` [${stats}]` : ""}
 ${p.text ?? ""}
 </post>`;
@@ -321,7 +319,6 @@ interface ThreadNode {
 		record?: Record<string, unknown>;
 		likeCount?: number;
 		replyCount?: number;
-		labels?: Label[];
 	};
 	parent?: ThreadNode;
 	replies?: ThreadNode[];
@@ -368,16 +365,9 @@ function formatThreadNode(node: ThreadNode, depth: number, lines: string[]): voi
 	const p = node.post;
 	const handle = p.author?.handle ?? p.author?.did ?? "unknown";
 	const text = (p.record?.text as string) ?? "";
-	const author = p.author?.did ?? "";
-	const labels = labelNames(p.labels, author);
-	const authorLabels = labelNames(p.author?.labels, author);
-	const tags = [
-		labels.length ? `labels=${labels.join(",")}` : "",
-		authorLabels.length ? `author-labels=${authorLabels.join(",")}` : "",
-	].filter(Boolean);
-	lines.push(
-		`${indent}${handle}: ${text} [${p.uri} ${p.cid}]${tags.map((tag) => ` ${tag}`).join("")}`,
-	);
+	const authorLabels = labelNames(p.author?.labels, p.author?.did ?? "");
+	const tag = authorLabels.length ? ` author-labels=${authorLabels.join(",")}` : "";
+	lines.push(`${indent}${handle}: ${text} [${p.uri} ${p.cid}]${tag}`);
 
 	if (node.replies) {
 		for (const reply of node.replies) {

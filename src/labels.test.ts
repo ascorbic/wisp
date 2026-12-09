@@ -43,22 +43,20 @@ describe("ACCEPT_LABELERS", () => {
 });
 
 describe("labels in prompts", () => {
-	it("shows post and author labels on timeline posts", () => {
+	it("shows author labels on timeline posts", () => {
 		const prompt = buildTimelineCheckPrompt([
 			{
 				uri: "at://did:plc:alice/app.bsky.feed.post/1",
 				cid: "c1",
 				author: { did: ALICE, handle: "alice.test" },
 				text: "hello",
-				labels: ["bottags:bottag-toplevel"],
 				authorLabels: ["hailey:ai-agent"],
 			},
 		]);
-		expect(prompt).toContain('labels="bottags:bottag-toplevel"');
-		expect(prompt).toContain('author-labels="hailey:ai-agent"');
+		expect(prompt).toContain(' author-labels="hailey:ai-agent">');
 	});
 
-	it("shows labels in the event's thread and the author's profile", () => {
+	it("shows author labels but not post labels in the event's thread, and the author's profile labels", () => {
 		const context = formatContext({
 			thread: {
 				post: {
@@ -76,7 +74,7 @@ describe("labels in prompts", () => {
 			},
 		});
 		expect(context).toContain(
-			"alice.test: hello [at://did:plc:alice/app.bsky.feed.post/1 c1] labels=bottags:bot-reply author-labels=hailey:ai-agent",
+			"alice.test: hello [at://did:plc:alice/app.bsky.feed.post/1 c1] author-labels=hailey:ai-agent\n",
 		);
 		expect(context).toContain('labels="bottags:undisclosed-bot"');
 	});
