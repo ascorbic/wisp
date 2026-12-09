@@ -19,6 +19,7 @@ import { replyRefs } from "./thread.js";
 
 const POST_MAX_GRAPHEMES = 300;
 const DM_MAX_GRAPHEMES = 1000;
+const RELATIONSHIPS_MAX_ACTORS = 30;
 
 const strongRef = (description: string) =>
 	obj(
@@ -527,10 +528,66 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					followersCount: result.followersCount,
 					followsCount: result.followsCount,
 					postsCount: result.postsCount,
+					youFollow: result.viewer?.following !== undefined,
+					followsYou: result.viewer?.followedBy !== undefined,
 					labels: result.labels?.map((l) => ({
 						src: l.src,
 						val: l.val,
 					})),
+				});
+			},
+		}),
+
+		defineTool({
+			name: "get_relationships",
+			description: `Whether you follow each account and whether it follows you, read live from Bluesky. Up to ${RELATIONSHIPS_MAX_ACTORS} accounts per call.`,
+			parameters: obj({
+				actors: arr(str(), {
+					description: `DIDs or handles of the accounts, at most ${RELATIONSHIPS_MAX_ACTORS}`,
+				}),
+			}),
+			replay: "safe",
+			async execute({ actors }) {
+				if (actors.length === 0 || actors.length > RELATIONSHIPS_MAX_ACTORS) {
+					return toolError(
+						`Give between 1 and ${RELATIONSHIPS_MAX_ACTORS} accounts; you gave ${actors.length}.`,
+					);
+				}
+				const resolved = await Promise.all(
+					actors.map(async (actor) => {
+						try {
+							return { actor, did: await toDid(actor, resolveHandle) };
+						} catch (error) {
+							return { actor, error: error instanceof Error ? error.message : String(error) };
+						}
+					}),
+				);
+				const dids = [
+					...new Set(
+						resolved.flatMap((entry) => (entry.did === undefined ? [] : [entry.did as Did])),
+					),
+				];
+				const { rpc, did: self } = await bluesky();
+				const found = new Map<string, { youFollow: boolean; followsYou: boolean }>();
+				if (dids.length > 0) {
+					const result = await ok(
+						rpc.get("app.bsky.graph.getRelationships", { params: { actor: self, others: dids } }),
+					);
+					for (const relationship of result.relationships) {
+						if (!("did" in relationship)) continue;
+						found.set(relationship.did, {
+							youFollow: relationship.following !== undefined,
+							followsYou: relationship.followedBy !== undefined,
+						});
+					}
+				}
+				return json({
+					relationships: resolved.map((entry) => {
+						if (entry.did === undefined) return entry;
+						const relationship = found.get(entry.did);
+						if (!relationship) return { ...entry, error: "Bluesky has no account with this DID." };
+						return { ...entry, ...relationship };
+					}),
 				});
 			},
 		}),
@@ -789,6 +846,47 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					rpc.get("app.bsky.feed.getTimeline", { params: { limit, cursor } }),
 				);
 				return json({ cursor: result.cursor, feed: result.feed.map(formatFeedItem) });
+			},
+		}),
+
+		defineTool({
+			name: "list_notifications",
+			description:
+				"List your Bluesky notifications, newest first: replies, mentions, quotes, likes, reposts and follows. Replies, mentions, likes and follows already reach you as events when they happen; use this to check what arrived over a period, such as after your session was summarized.",
+			parameters: obj({
+				reasons: opt(
+					arr(oneOf(["reply", "mention", "quote", "like", "repost", "follow"]), {
+						description: "Only these kinds of notification (default all)",
+					}),
+				),
+				limit: opt(
+					int({
+						minimum: 1,
+						maximum: 100,
+						description: "Max notifications to return (default 30)",
+					}),
+				),
+				cursor: opt(str({ description: "Pagination cursor from a previous response" })),
+			}),
+			replay: "safe",
+			async execute({ reasons, limit = 30, cursor }) {
+				const { rpc } = await bluesky();
+				const result = await ok(
+					rpc.get("app.bsky.notification.listNotifications", {
+						params: { limit, cursor, reasons },
+					}),
+				);
+				return json({
+					cursor: result.cursor,
+					notifications: result.notifications.map((notification) => ({
+						reason: notification.reason,
+						author: { did: notification.author.did, handle: notification.author.handle },
+						uri: notification.uri,
+						subject: notification.reasonSubject,
+						text: (notification.record as { text?: unknown }).text,
+						indexedAt: notification.indexedAt,
+					})),
+				});
 			},
 		}),
 
