@@ -2,7 +2,7 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { json, toolError } from "./result.js";
 
-export const ALARM_TEXT_MAX_CHARS = 4000;
+export const ALARM_TEXT_MAX_CHARS = 500;
 export const ALARMS_MAX_PENDING = 50;
 const ALARM_MAX_DAYS_AHEAD = 90;
 const DAY = 86_400_000;
