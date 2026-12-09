@@ -4,6 +4,7 @@ import { setState, type Sql } from "../db.js";
 import { json, toolError } from "./result.js";
 
 export const SCRATCHPAD_MAX_CHARS = 8000;
+export const NORMS_WARN_CHARS = 20_000;
 
 export function identityTools(sql: Sql) {
 	return [
@@ -20,7 +21,11 @@ export function identityTools(sql: Sql) {
 			replay: "safe",
 			async execute({ norms }) {
 				await setState(sql, "norms", norms);
-				return json({ updated: true });
+				if (norms.length <= NORMS_WARN_CHARS) return json({ updated: true });
+				return json({
+					updated: true,
+					warning: `Your norms are ${norms.length} characters, over the ${NORMS_WARN_CHARS} guide. They are saved, but they fill every request: it's time to make them smaller, keeping operative rules here and moving history and examples to your journal.`,
+				});
 			},
 		}),
 
