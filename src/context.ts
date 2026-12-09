@@ -49,9 +49,6 @@ async function fetchProfile(rpc: Client, did: string): Promise<AuthorProfile | u
 		const result = await ok(
 			rpc.get("app.bsky.actor.getProfile", {
 				params: { actor: did as Did },
-				headers: {
-					"atproto-accept-labelers": "did:plc:saslbwamakedc4h6c5bmshvz",
-				},
 			}),
 		);
 		return {

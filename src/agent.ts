@@ -18,6 +18,7 @@ import { Scheduler } from "agents/schedules";
 import { bluesky } from "./bluesky.js";
 import { fetchEventContext } from "./context.js";
 import { getState, readSqlOn, setState, sqlOn } from "./db.js";
+import { labelNames } from "./labels.js";
 import { wispExtension } from "./extension.js";
 import { connectJetstream, type JetstreamEvent } from "./jetstream.js";
 import {
@@ -427,6 +428,8 @@ export class Wisp extends DurableObject<Env> {
 				indexedAt: record.createdAt,
 				repostedBy:
 					reason?.$type === "app.bsky.feed.defs#reasonRepost" ? reason.by?.handle : undefined,
+				labels: labelNames(p.labels, p.author.did),
+				authorLabels: labelNames(p.author.labels, p.author.did),
 			};
 		});
 		await this.submit(buildTimelineCheckPrompt(posts), operationId, { kind: "wisp.timeline" });

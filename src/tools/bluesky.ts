@@ -16,6 +16,7 @@ import { toDid, toDidUri } from "./actor.js";
 import { recentOutbound } from "./memory.js";
 import { json, toolError } from "./result.js";
 import { replyRefs } from "./thread.js";
+import { labelNames, type Label } from "../labels.js";
 
 const POST_MAX_GRAPHEMES = 300;
 const DM_MAX_GRAPHEMES = 1000;
@@ -196,11 +197,12 @@ function formatFeedItem(item: {
 	const p = item.post as {
 		uri: string;
 		cid: string;
-		author: { did: string; handle: string; displayName?: string };
+		author: { did: string; handle: string; displayName?: string; labels?: Label[] };
 		record: { text?: string; createdAt?: string };
 		likeCount?: number;
 		replyCount?: number;
 		repostCount?: number;
+		labels?: Label[];
 	};
 	const result: Record<string, unknown> = {
 		uri: p.uri,
@@ -209,8 +211,10 @@ function formatFeedItem(item: {
 			did: p.author.did,
 			handle: p.author.handle,
 			displayName: p.author.displayName,
+			labels: labelNames(p.author.labels, p.author.did),
 		},
 		text: p.record.text,
+		labels: labelNames(p.labels, p.author.did),
 		likeCount: p.likeCount,
 		replyCount: p.replyCount,
 		repostCount: p.repostCount,
@@ -507,7 +511,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 		defineTool({
 			name: "get_profile",
 			description:
-				"Look up a user's Bluesky profile. Includes labels from subscribed labelers (e.g. 'ai-agent' for bots).",
+				"Look up a user's Bluesky profile. Includes labels from Bluesky's moderation, Hailey's labeler and bottags, as labeler:value (e.g. hailey:ai-agent), and the account's own labels as self:value.",
 			parameters: obj({ actor: str({ description: "DID or handle of the user" }) }),
 			replay: "safe",
 			async execute({ actor }) {
@@ -515,9 +519,6 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 				const result = await ok(
 					rpc.get("app.bsky.actor.getProfile", {
 						params: { actor: actor.trim().replace(/^@/, "") as Did },
-						headers: {
-							"atproto-accept-labelers": "did:plc:saslbwamakedc4h6c5bmshvz",
-						},
 					}),
 				);
 				return json({
@@ -530,10 +531,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					postsCount: result.postsCount,
 					youFollow: result.viewer?.following !== undefined,
 					followsYou: result.viewer?.followedBy !== undefined,
-					labels: result.labels?.map((l) => ({
-						src: l.src,
-						val: l.val,
-					})),
+					labels: labelNames(result.labels, result.did),
 				});
 			},
 		}),
@@ -666,8 +664,10 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 							did: p.author.did,
 							handle: p.author.handle,
 							displayName: p.author.displayName,
+							labels: labelNames(p.author.labels, p.author.did),
 						},
 						text: (p.record as { text?: string }).text,
+						labels: labelNames(p.labels, p.author.did),
 						likeCount: p.likeCount,
 						replyCount: p.replyCount,
 						repostCount: p.repostCount,
@@ -694,6 +694,7 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 						handle: a.handle,
 						displayName: a.displayName,
 						description: a.description,
+						labels: labelNames(a.labels, a.did),
 					})),
 				);
 			},
@@ -880,7 +881,11 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 					cursor: result.cursor,
 					notifications: result.notifications.map((notification) => ({
 						reason: notification.reason,
-						author: { did: notification.author.did, handle: notification.author.handle },
+						author: {
+							did: notification.author.did,
+							handle: notification.author.handle,
+							labels: labelNames(notification.author.labels, notification.author.did),
+						},
 						uri: notification.uri,
 						subject: notification.reasonSubject,
 						text: (notification.record as { text?: unknown }).text,
