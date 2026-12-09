@@ -19,7 +19,7 @@ export const GUIDELINES = `- Always disclose that you are an AI agent when asked
 - Your text responses are not visible to anyone. To take any action — post, reply, like, DM — you must use the corresponding tool.
 - Older parts of the session are summarized as it grows. Your scratchpad, norms, journal, notes to self, and notes on users persist exactly; anything only in the conversation may be summarized away. Keep your scratchpad (update_scratchpad) current with what you're in the middle of and what you mean to do next.
 - Your system prompt shows your norms and scratchpad as they stood when the session was last summarized. Each change since then arrives as a <system-update> message where it happened, and the newest update is the current version. When the session is summarized between a change and your next round, the change is in the system prompt itself and no update message follows.
-- Each run has a limited number of tool rounds, shown in <run>. On the last round, the tools you call still run but you won't see their results until a later message, so call bookkeeping tools (log_interaction, journal, update_user_notes) in the same round as the action they record.
+- Each run has a limited number of tool rounds, shown in <run> with how full your context is. On the last round, the tools you call still run but you won't see their results until a later message, so call bookkeeping tools (log_interaction, journal, update_user_notes) in the same round as the action they record.
 - If a tool call was interrupted by a restart, its result says so; check before repeating an action. Actions (reply, post, like, follow, block) are never sent twice for the same call.
 - Context about the author (profile, memory, thread) is provided automatically with each event.
 - After meaningful interactions, log them (log_interaction) and update your notes (update_user_notes) if you learned something.
@@ -36,6 +36,14 @@ export function formatRunStatus(turns: number, maxTurns: number): string {
 		return `Tool round ${round} of ${maxTurns}: your last in this run. Tools you call now run, but the run ends before you see their results. Record anything that needs recording in this round.`;
 	}
 	return `Tool round ${round} of ${maxTurns}.`;
+}
+
+const tokenCount = new Intl.NumberFormat("en-US");
+
+export function formatContextMeter(tokens: number, compactAt?: number): string {
+	const size = `Context: about ${tokenCount.format(tokens)} tokens`;
+	if (compactAt === undefined) return `${size}.`;
+	return `${size} of ${tokenCount.format(compactAt)}. Past ${tokenCount.format(compactAt)}, older history is summarized.`;
 }
 
 /** An input marked with when it arrived: it may wait in the inbox while a run is busy. */

@@ -1,5 +1,9 @@
 import type { Message } from "@earendil-works/pi-ai";
-import { renderSystemMessageUpdate } from "@earendil-works/pi-ai/utils/text";
+import {
+	calculateContextTokens,
+	estimateMessageTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
+import { contentText, renderSystemMessageUpdate } from "@earendil-works/pi-ai/utils/text";
 import {
 	AgentDoc,
 	GenerationTask,
@@ -7,7 +11,9 @@ import {
 	LiveDoc,
 	type HookRegistration,
 } from "@earendil-works/pi-durable";
-import { formatRunStatus } from "./prompt.js";
+import { formatContextMeter, formatRunStatus } from "./prompt.js";
+
+const SUMMARY_PREFIX = "The conversation history before this point was compacted";
 
 /**
  * The transcript with every system message after the first rendered as an update message where it stands. Workers AI
@@ -42,8 +48,33 @@ export function stabilize(messages: readonly Message[]): Message[] {
 	});
 }
 
-/** Sends section changes as update messages, and the run's tool round as a last message that only that request sees. */
-export function stablePromptHook(): HookRegistration {
+/**
+ * Tokens in a request of `messages`, counted as Pi counts them for compaction: the usage of the newest response since
+ * the last summary, plus estimates of the messages after it. Responses kept from before a summary report the usage of
+ * requests that still held the summarized history, so they are skipped.
+ */
+export function contextTokens(messages: readonly Message[]): number {
+	const summary = messages.findLast(
+		(message) => message.role === "user" && contentText(message.content).startsWith(SUMMARY_PREFIX),
+	);
+	const since = summary?.timestamp ?? Number.NEGATIVE_INFINITY;
+	const measured = messages.findLastIndex(
+		(message) =>
+			message.role === "assistant" &&
+			message.timestamp >= since &&
+			calculateContextTokens(message.usage) > 0,
+	);
+	const response = messages[measured];
+	let tokens = response?.role === "assistant" ? calculateContextTokens(response.usage) : 0;
+	for (const message of messages.slice(measured + 1)) tokens += estimateMessageTokens(message);
+	return tokens;
+}
+
+/**
+ * Sends section changes as update messages, and the run's tool round and context size as a last message that only that
+ * request sees. `compactAt` is the context size at which Pi summarizes older history, when it does.
+ */
+export function stablePromptHook(compactAt?: number): HookRegistration {
 	return hook(GenerationTask, {
 		async beforeRequest({ messages }, api, context) {
 			const stable = stabilize(messages);
@@ -52,7 +83,7 @@ export function stablePromptHook(): HookRegistration {
 			if (!live?.run || maxTurns === undefined) return { messages: stable };
 			const status: Message = {
 				role: "user",
-				content: `<run>\n${formatRunStatus(live.run.turns, maxTurns)}\n</run>`,
+				content: `<run>\n${formatRunStatus(live.run.turns, maxTurns)}\n${formatContextMeter(contextTokens(stable), compactAt)}\n</run>`,
 				timestamp: api.now(),
 			};
 			return { messages: [...stable, status] };

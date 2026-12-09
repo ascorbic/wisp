@@ -24,7 +24,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { afterEach, describe, expect, it } from "vitest";
-import { stablePromptHook, stabilize } from "./stable-prompt.js";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { contextTokens, stablePromptHook, stabilize } from "./stable-prompt.js";
 import { json } from "./tools/result.js";
 
 const context = BACKGROUND_CONTEXT;
@@ -117,6 +118,45 @@ describe("stabilize", () => {
 	});
 });
 
+describe("contextTokens", () => {
+	function response(totalTokens: number, timestamp: number): AssistantMessage {
+		const message = fauxAssistantMessage(fauxText("ok"));
+		return { ...message, usage: { ...message.usage, totalTokens }, timestamp };
+	}
+
+	const summary: Message = {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Summary\n</summary>",
+			},
+		],
+		timestamp: T0 + 10,
+	};
+	const after = user("x".repeat(350));
+
+	it("counts the newest response's usage and estimates the messages after it", () => {
+		expect(
+			contextTokens([user("a"), response(1_000, T0 + 1), response(5_000, T0 + 2), after]),
+		).toBe(5_000 + estimateMessageTokens(after));
+	});
+
+	it("estimates every message when the only responses were kept from before a summary", () => {
+		const kept = response(120_000, T0 + 5);
+		const messages = [summary, kept, after];
+		expect(contextTokens(messages)).toBe(
+			messages.reduce((tokens, message) => tokens + estimateMessageTokens(message), 0),
+		);
+	});
+
+	it("counts a response made after the summary", () => {
+		expect(
+			contextTokens([summary, response(120_000, T0 + 5), response(30_000, T0 + 20), after]),
+		).toBe(30_000 + estimateMessageTokens(after));
+	});
+});
+
 describe("stablePromptHook", () => {
 	let harness: Harness | undefined;
 
@@ -125,7 +165,7 @@ describe("stablePromptHook", () => {
 		harness = undefined;
 	});
 
-	async function open(maxTurns: number | undefined, keepRecentTokens = 20_000) {
+	async function open(maxTurns: number | undefined, keepRecentTokens = 20_000, compactAt?: number) {
 		const faux = fauxProvider({ models: [{ id: "faux", contextWindow: 200_000 }] });
 		const models = createModels();
 		models.setProvider(faux.provider);
@@ -147,7 +187,7 @@ describe("stablePromptHook", () => {
 						},
 					}),
 				],
-				hooks: [stablePromptHook()],
+				hooks: [stablePromptHook(compactAt)],
 				sections: [section("pad", () => pad)],
 			}),
 		);
@@ -175,7 +215,7 @@ describe("stablePromptHook", () => {
 	const last = (request: TranscriptContext) => texts(request.messages.slice(-1))[0];
 
 	it("holds the system prompt still across a run and reports changes and the round as messages", async () => {
-		const { faux, root, requests, capture } = await open(5);
+		const { faux, root, requests, capture } = await open(5, undefined, 150_000);
 		faux.setResponses([
 			capture(
 				fauxAssistantMessage(fauxToolCall("set_pad", { text: "two" }), { stopReason: "toolUse" }),
@@ -191,8 +231,16 @@ describe("stablePromptHook", () => {
 		expect(requests).toHaveLength(2);
 		expect(prompt(requests[1]!)).toBe(prompt(requests[0]!));
 		expect(prompt(requests[0]!)).toBe("<pad>\none\n</pad>");
-		expect(last(requests[0]!)).toBe("<run>\nTool round 1 of 5.\n</run>");
-		expect(last(requests[1]!)).toBe("<run>\nTool round 2 of 5.\n</run>");
+		const meter = (tokens: number) =>
+			`Context: about ${tokens.toLocaleString("en-US")} tokens of 150,000. Past 150,000, older history is summarized.`;
+		const sent = (request: TranscriptContext) => contextTokens(request.messages.slice(0, -1));
+		expect(last(requests[0]!)).toBe(
+			`<run>\nTool round 1 of 5.\n${meter(sent(requests[0]!))}\n</run>`,
+		);
+		expect(last(requests[1]!)).toBe(
+			`<run>\nTool round 2 of 5.\n${meter(sent(requests[1]!))}\n</run>`,
+		);
+		expect(sent(requests[1]!)).toBeGreaterThan(sent(requests[0]!));
 		const updates = texts(requests[1]!.messages).filter((text) =>
 			text.startsWith("<system-update>"),
 		);

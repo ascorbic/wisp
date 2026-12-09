@@ -83,7 +83,9 @@ export class Wisp extends DurableObject<Env> {
 	private readonly harness = new PiHarness({
 		harness: ({ storage, context, instrument }) => {
 			const registry = createRegistry();
-			registry.install(wispExtension(this.db, bluesky, this.summaryModel));
+			const limits = this.contextLimits();
+			const compactAt = limits && limits.contextWindow - limits.reserveTokens;
+			registry.install(wispExtension(this.db, bluesky, this.summaryModel, compactAt));
 			return Harness.open(
 				storage,
 				instrument({
@@ -129,18 +131,28 @@ export class Wisp extends DurableObject<Env> {
 	private rateLimitDroppedGlobal = 0;
 	private rateLimitSweepCounter = 0;
 
-	private settings(): HarnessSettings {
+	/** The model's context window and the tokens Pi keeps free in it, when the model reports a window. */
+	private contextLimits(): { contextWindow: number; reserveTokens: number } | undefined {
 		const contextWindow = "contextWindow" in this.model ? this.model.contextWindow : undefined;
+		if (!contextWindow) return undefined;
+		return {
+			contextWindow,
+			reserveTokens: Math.max(16_384, contextWindow - CONTEXT_BUDGET_TOKENS),
+		};
+	}
+
+	private settings(): HarnessSettings {
+		const limits = this.contextLimits();
 		return {
 			followUpMode: "all",
 			steeringMode: "all",
 			afterFailedRun: "continue",
 			compaction: {
 				keepRecentTokens: KEEP_RECENT_TOKENS,
-				...(contextWindow && {
+				...(limits && {
 					modelOverrides: {
 						[`${this.model.provider}/${this.model.id}`]: {
-							reserveTokens: Math.max(16_384, contextWindow - CONTEXT_BUDGET_TOKENS),
+							reserveTokens: limits.reserveTokens,
 						},
 					},
 				}),
