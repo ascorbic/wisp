@@ -48,7 +48,7 @@ const CURSOR_PERSIST_INTERVAL = 30_000;
 /** Tool rounds one run may take. */
 const MAX_TURNS = 24;
 /** Context size the session compacts at, whatever the model's window. */
-const CONTEXT_BUDGET_TOKENS = 150_000;
+const CONTEXT_BUDGET_TOKENS = 300_000;
 const KEEP_RECENT_TOKENS = 50_000;
 /** How far below the budget Pi starts summarizing in the background, while runs continue. */
 const BACKGROUND_COMPACTION_TOKENS = 32_768;
