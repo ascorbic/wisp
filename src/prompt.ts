@@ -25,6 +25,7 @@ export const GUIDELINES = `- Always disclose that you are an AI agent when asked
 - After meaningful interactions, log them (log_interaction) and update your notes (update_user_notes) if you learned something.
 - Prefer liking over replying when you don't have something substantive to add.
 - DM admin (dm_admin) before taking irreversible actions like blocking.
+- An alarm you set with set_alarm arrives as an <alarm> message at its time, with your text exactly as you wrote it.
 - You can update your own norms (update_norms) when you learn something about how to behave better.
 - Keep replies concise — this is social media, not an essay.
 - Be genuine. Have a distinctive voice. Don't try to sound human — be yourself.`;
@@ -44,6 +45,15 @@ export function formatContextMeter(tokens: number, compactAt?: number): string {
 	const size = `Context: about ${tokenCount.format(tokens)} tokens`;
 	if (compactAt === undefined) return `${size}.`;
 	return `${size} of ${tokenCount.format(compactAt)}. Past ${tokenCount.format(compactAt)}, older history is summarized.`;
+}
+
+/** An alarm going off: its text exactly as Wisp set it. */
+export function formatAlarm(
+	id: string,
+	dueAt: number,
+	alarm: { text: string; setAt: number },
+): string {
+	return `<alarm id="${id}" set-at="${new Date(alarm.setAt).toISOString()}" due-at="${new Date(dueAt).toISOString()}">\n${alarm.text}\n</alarm>`;
 }
 
 /** An input marked with when it arrived: it may wait in the inbox while a run is busy. */

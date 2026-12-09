@@ -11,6 +11,7 @@ import { compactionHook } from "./compaction.js";
 import { getState, sqlOn } from "./db.js";
 import { GUIDELINES } from "./prompt.js";
 import { stablePromptHook } from "./stable-prompt.js";
+import { alarmTools, type Alarms } from "./tools/alarms.js";
 import { blueskyTools, resolveHandle } from "./tools/bluesky.js";
 import { identityTools } from "./tools/identity.js";
 import { memoryTools } from "./tools/memory.js";
@@ -36,6 +37,7 @@ function logged(tool: ToolRegistration): ToolRegistration {
 export function wispExtension(
 	db: DurableObjectSqliteDatabase,
 	bluesky: () => Promise<Bluesky>,
+	alarms: Alarms,
 	summaryModel: Model<Api>,
 	compactAt?: number,
 ): Extension {
@@ -44,6 +46,7 @@ export function wispExtension(
 		...memoryTools(db, resolveHandle),
 		...identityTools(sql),
 		...blueskyTools(bluesky, sql),
+		...alarmTools(alarms),
 	];
 
 	return defineExtension({

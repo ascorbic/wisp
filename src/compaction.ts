@@ -25,6 +25,8 @@ const LEDGER_TOOLS = new Set([
 	"note_to_self",
 	"update_note",
 	"resolve_note",
+	"set_alarm",
+	"cancel_alarm",
 	"update_user_notes",
 	"set_user_tier",
 	"update_norms",

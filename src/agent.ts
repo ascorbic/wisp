@@ -26,12 +26,14 @@ import {
 	buildThinkingPrompt,
 	buildTimelineCheckPrompt,
 	formatAdminDm,
+	formatAlarm,
 	formatContext,
 	formatEvent,
 	stamped,
 	type TimelinePost,
 } from "./prompt.js";
 import { migrate } from "./schema.js";
+import type { AlarmPayload, Alarms } from "./tools/alarms.js";
 import { listRecordsFromPds } from "./tools/bluesky.js";
 import SEED_IDENTITY from "./seed-identity.txt" with { type: "txt" };
 
@@ -88,7 +90,7 @@ export class Wisp extends DurableObject<Env> {
 			const limits = this.contextLimits();
 			const compactAt =
 				limits && limits.contextWindow - limits.reserveTokens - BACKGROUND_COMPACTION_TOKENS;
-			registry.install(wispExtension(this.db, bluesky, this.summaryModel, compactAt));
+			registry.install(wispExtension(this.db, bluesky, this.alarms, this.summaryModel, compactAt));
 			return Harness.open(
 				storage,
 				instrument({
@@ -112,8 +114,34 @@ export class Wisp extends DurableObject<Env> {
 				this.checkTimeline(`timeline:${this.slot(TIMELINE_CHECK_INTERVAL_SECONDS)}`),
 			post: (_payload: unknown, schedule: { id: string }) =>
 				this.post(`post:${schedule.id}`, schedule.id),
+			alarm: (payload: AlarmPayload, schedule: { id: string; time: number }) =>
+				this.submit(
+					formatAlarm(schedule.id, schedule.time * 1000, payload),
+					`alarm:${schedule.id}`,
+					{ kind: "wisp.alarm" },
+					"steer",
+				),
 		},
 	});
+
+	/** Wisp's alarms, held as one-shot schedules of the alarm callback. */
+	private readonly alarms: Alarms = {
+		set: async (at, payload) =>
+			this.scheduler.set(new Date(at), "alarm", payload, { idempotent: true }),
+		list: async () =>
+			(await this.scheduler.list({ type: "scheduled" }))
+				.filter((schedule) => schedule.callback === "alarm")
+				.map((schedule) => ({
+					...(schedule.payload as AlarmPayload),
+					id: schedule.id,
+					at: (schedule as { time: number }).time * 1000,
+				})),
+		cancel: async (id) => {
+			const schedule = await this.scheduler.get(id);
+			if (schedule?.callback !== "alarm") return false;
+			return this.scheduler.cancel(id);
+		},
+	};
 
 	readonly lifecycle = Lifecycle.install(this).use(this.harness).use(this.scheduler);
 
