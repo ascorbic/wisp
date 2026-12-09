@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../schema.js";
 import { sqlOn } from "../db.js";
 import { memoryTools, recentOutbound } from "./memory.js";
@@ -425,5 +425,119 @@ describe("correct_interaction", () => {
 		};
 		expect(result.isError).toBe(true);
 		expect(result.output[0]!.text).toContain("999");
+	});
+});
+
+describe("interaction_stats", () => {
+	const HOUR = 3_600_000;
+
+	beforeEach(async () => {
+		vi.useFakeTimers({ now: T0 });
+		await addUser(ALICE, 5, T0);
+		await addUser(BOB, 1, T0);
+		for (const [did, direction, type, at] of [
+			[ALICE, "inbound", "reply", T0 - 1 * HOUR],
+			[ALICE, "outbound", "like", T0 - 2 * HOUR],
+			[ALICE, "outbound", "like", T0 - 5 * HOUR],
+			[ALICE, "outbound", "reply", T0 - 30 * HOUR],
+			[ALICE, "inbound", "mention", T0 - 50 * HOUR],
+			[BOB, "outbound", "like", T0 - 1 * HOUR],
+		] as const) {
+			await db.run(
+				"INSERT INTO interactions (user_did, direction, type, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+				did,
+				direction,
+				type,
+				`${direction} ${type}`,
+				at,
+			);
+		}
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("counts one account's interactions by direction and type over 4 and 24 hours", async () => {
+		const result = await call("interaction_stats", { user_did: ALICE });
+		expect(result).toEqual({
+			did: ALICE,
+			windows: [
+				{
+					hours: 4,
+					since: "2026-12-08T08:00:00.000Z",
+					inbound: { reply: 1 },
+					outbound: { like: 1 },
+				},
+				{
+					hours: 24,
+					since: "2026-12-07T12:00:00.000Z",
+					inbound: { reply: 1 },
+					outbound: { like: 2 },
+				},
+			],
+			lastInbound: "2026-12-08T11:00:00.000Z",
+			lastOutbound: "2026-12-08T10:00:00.000Z",
+		});
+	});
+
+	it("adds a window of the hours asked for", async () => {
+		const result = await call("interaction_stats", { user_did: ALICE, hours: 72 });
+		expect(result.windows.map((window: { hours: number }) => window.hours)).toEqual([4, 24, 72]);
+		expect(result.windows[2]).toMatchObject({
+			inbound: { reply: 1, mention: 1 },
+			outbound: { like: 2, reply: 1 },
+		});
+	});
+
+	it("takes a handle", async () => {
+		const result = await call("interaction_stats", { user_did: "@alice.test" });
+		expect(result.did).toBe(ALICE);
+		expect(result.windows[0].outbound).toEqual({ like: 1 });
+	});
+
+	it("reports an account with no interactions as empty windows", async () => {
+		const result = await call("interaction_stats", { user_did: "did:plc:nobody" });
+		expect(result.windows[1]).toMatchObject({ inbound: {}, outbound: {} });
+		expect(result.lastInbound).toBeNull();
+		expect(result.lastOutbound).toBeNull();
+	});
+});
+
+describe("update_note", () => {
+	beforeEach(async () => {
+		await db.run(
+			"INSERT INTO notes_to_self (topic, content, created_at) VALUES (?, ?, ?)",
+			"queue",
+			"line one\nstale line",
+			T0,
+		);
+	});
+
+	it("rewrites a note's content in place, keeping its id, topic and creation time", async () => {
+		expect(await call("update_note", { id: 1, content: "line one\nfixed line" })).toEqual({
+			updated: true,
+		});
+		const { notes } = await call("get_notes_to_self", {});
+		expect(notes).toEqual([
+			expect.objectContaining({
+				id: 1,
+				topic: "queue",
+				content: "line one\nfixed line",
+				created_at: "2026-12-08T12:00:00.000Z",
+			}),
+		]);
+	});
+
+	it("changes the topic when one is given", async () => {
+		await call("update_note", { id: 1, content: "c", topic: "queue v2" });
+		const { notes } = await call("get_notes_to_self", {});
+		expect(notes[0]).toMatchObject({ topic: "queue v2", content: "c" });
+	});
+
+	it("reports a note that doesn't exist", async () => {
+		const tool = tools().find((candidate) => candidate.name === "update_note")!;
+		const result = await tool.execute({ id: 99, content: "x" } as never, callApi(), {} as Context);
+		expect(result).toMatchObject({ isError: true });
 	});
 });

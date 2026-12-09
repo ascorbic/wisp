@@ -54,6 +54,8 @@ function readable<T extends object>(row: T): T {
 	) as T;
 }
 
+const STATS_WINDOWS = [4, 24];
+
 const INTERACTION_COLUMNS = "id, user_did, direction, type, uri, summary, created_at";
 
 /** Wisp's most recent outbound interactions with anyone, newest first. */
@@ -241,6 +243,60 @@ export function memoryTools(db: SqliteDatabase, resolveHandle: ResolveHandle) {
 		}),
 
 		defineTool({
+			name: "interaction_stats",
+			description: `Count your logged interactions with one account by direction and type over the last ${STATS_WINDOWS.join(" and ")} hours, plus any other window you ask for, with the times of the latest inbound and outbound. Counts come from log_interaction rows.`,
+			parameters: obj({
+				user_did: str({ description: "The user's DID or handle" }),
+				hours: opt(
+					int({
+						minimum: 1,
+						maximum: 24 * 90,
+						description: "Another window to count, in hours",
+					}),
+				),
+			}),
+			replay: "safe",
+			async execute({ user_did: actor, hours }) {
+				const did = await toDid(actor, resolveHandle);
+				const now = Date.now();
+				const windows = hours === undefined ? STATS_WINDOWS : [...STATS_WINDOWS, hours];
+				const counted = await Promise.all(
+					windows.map(async (window) => {
+						const since = now - window * 3_600_000;
+						const rows = await sql<{ direction: string; type: string; count: number }>`
+							SELECT direction, type, COUNT(*) AS count FROM interactions
+							WHERE user_did = ${did} AND created_at >= ${since}
+							GROUP BY direction, type ORDER BY direction, type`;
+						const byType = (direction: string) =>
+							Object.fromEntries(
+								rows
+									.filter((row) => row.direction === direction)
+									.map((row) => [row.type, row.count]),
+							);
+						return {
+							hours: window,
+							since: new Date(since).toISOString(),
+							inbound: byType("inbound"),
+							outbound: byType("outbound"),
+						};
+					}),
+				);
+				const latest = async (direction: string) => {
+					const [row] = await sql<{ created_at: number | null }>`
+						SELECT MAX(created_at) AS created_at FROM interactions
+						WHERE user_did = ${did} AND direction = ${direction}`;
+					return row?.created_at == null ? null : new Date(row.created_at).toISOString();
+				};
+				return json({
+					did,
+					windows: counted,
+					lastInbound: await latest("inbound"),
+					lastOutbound: await latest("outbound"),
+				});
+			},
+		}),
+
+		defineTool({
 			name: "journal",
 			description:
 				"Log an observation, thought, or decision to your journal. Use for things worth remembering but that don't belong in a user profile.",
@@ -381,6 +437,27 @@ export function memoryTools(db: SqliteDatabase, resolveHandle: ResolveHandle) {
 					await sql<NoteToSelf>`SELECT id, topic, content, status, created_at, completed_at
 					FROM notes_to_self WHERE status = 'pending' ORDER BY created_at ASC`;
 				return json({ notes: notes.map(readable) });
+			},
+		}),
+
+		defineTool({
+			name: "update_note",
+			description:
+				"Rewrite a note to self in place: its content, and its topic if you give one. It keeps its id, status and creation time.",
+			parameters: obj({
+				id: int({ description: "The note ID" }),
+				content: str({
+					description: "The note's complete new content. Replaces the current content.",
+				}),
+				topic: opt(str({ description: "A new topic for the note" })),
+			}),
+			replay: "safe",
+			async execute({ id, content, topic }) {
+				const [note] = await sql<{ id: number }>`UPDATE notes_to_self
+					SET content = ${content}, topic = COALESCE(${topic ?? null}, topic)
+					WHERE id = ${id} RETURNING id`;
+				if (!note) return toolError(`No note has id ${id}.`);
+				return json({ updated: true });
 			},
 		}),
 

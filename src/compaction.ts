@@ -23,6 +23,7 @@ const LEDGER_TOOLS = new Set([
 	"correct_interaction",
 	"journal",
 	"note_to_self",
+	"update_note",
 	"resolve_note",
 	"update_user_notes",
 	"set_user_tier",
