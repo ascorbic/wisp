@@ -188,11 +188,6 @@ export class Wisp extends DurableObject<Env> {
 		if ((await getState(this.sql, "identity")) === undefined) {
 			await setState(this.sql, "identity", SEED_IDENTITY);
 		}
-		if ((await getState(this.sql, "last_post_at")) === undefined) {
-			const [lastPost] = await this.sql<{ created_at: number }>`SELECT created_at FROM activity_log
-				WHERE summary LIKE 'Posted:%' ORDER BY created_at DESC LIMIT 1`;
-			if (lastPost) await setState(this.sql, "last_post_at", String(lastPost.created_at));
-		}
 		// Wisp was running before its state moved: it ran from its alarm, without a flag.
 		if (
 			(await getState(this.sql, "started")) === undefined &&
@@ -404,7 +399,8 @@ export class Wisp extends DurableObject<Env> {
 			type: string;
 			created_at: number;
 		}>`SELECT summary, type, created_at FROM interactions ORDER BY created_at DESC LIMIT 10`;
-		const lastPostAt = await getState(this.sql, "last_post_at");
+		const lastPostAt =
+			(await getState(this.sql, "last_post_at")) ?? (await this.lastPostFromAppView());
 
 		await this.submit(
 			buildSpontaneousPostPrompt(
@@ -416,6 +412,26 @@ export class Wisp extends DurableObject<Env> {
 			{ kind: "wisp.post" },
 		);
 		if (scheduleId) await this.ensurePostScheduled(scheduleId);
+	}
+
+	/** When Wisp's newest top-level post was indexed, stored so later prompts read it from state. */
+	private async lastPostFromAppView(): Promise<string | undefined> {
+		try {
+			const { rpc, did } = await bluesky();
+			const { feed } = await ok(
+				rpc.get("app.bsky.feed.getAuthorFeed", {
+					params: { actor: did, filter: "posts_no_replies", limit: 20 },
+				}),
+			);
+			const post = feed.find((item) => !item.reason);
+			if (!post) return undefined;
+			const at = String(Date.parse(post.post.indexedAt));
+			await setState(this.sql, "last_post_at", at);
+			return at;
+		} catch (err) {
+			console.error("Last post lookup failed:", err);
+			return undefined;
+		}
 	}
 
 	// --- Admin DMs ---
