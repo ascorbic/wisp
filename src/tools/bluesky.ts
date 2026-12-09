@@ -18,6 +18,7 @@ import { json, toolError } from "./result.js";
 import { replyRefs } from "./thread.js";
 
 const POST_MAX_GRAPHEMES = 300;
+const DM_MAX_GRAPHEMES = 1000;
 
 const strongRef = (description: string) =>
 	obj(
@@ -105,10 +106,14 @@ async function buildRichText(
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-function tooLong(text: string): string | undefined {
+function tooLong(
+	text: string,
+	limit = POST_MAX_GRAPHEMES,
+	outcome = "Not posted",
+): string | undefined {
 	const count = [...graphemes.segment(text)].length;
-	if (count <= POST_MAX_GRAPHEMES) return undefined;
-	return `Not posted: the text is ${count} characters and Bluesky allows ${POST_MAX_GRAPHEMES}. Cut at least ${count - POST_MAX_GRAPHEMES} characters and try again.`;
+	if (count <= limit) return undefined;
+	return `${outcome}: the text is ${count} characters and Bluesky allows ${limit}. Cut at least ${count - limit} characters and try again.`;
 }
 
 /**
@@ -814,8 +819,14 @@ export function blueskyTools(bluesky: () => Promise<Bluesky>, sql: Sql) {
 			name: "dm_admin",
 			description:
 				"Send a DM to Matt (admin). Use for: replying to his messages, reporting issues, requesting approval for irreversible actions (like blocking), sharing activity updates, or when you're uncertain about something.",
-			parameters: obj({ message: str({ description: "Message to send to admin" }) }),
+			parameters: obj({
+				message: str({
+					description: `Message to send to admin, at most ${DM_MAX_GRAPHEMES} characters`,
+				}),
+			}),
 			async execute({ message }) {
+				const error = tooLong(message, DM_MAX_GRAPHEMES, "Not sent");
+				if (error) return toolError(error);
 				const { chatRpc } = await bluesky();
 				const convo = await ok(
 					chatRpc.get("chat.bsky.convo.getConvoForMembers", {
