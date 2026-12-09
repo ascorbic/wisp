@@ -15,7 +15,7 @@ Autonomous AI agent on Bluesky, running on Cloudflare Workers + Durable Objects.
 Single Durable Object (`Wisp`) handles everything:
 
 - One Pi root session. Jetstream events, admin DMs (as steers) and scheduled prompts are submitted to it with idempotent operation ids; Pi queues them while a run is busy
-- Tools and prompt sections live in one extension (`src/extension.ts`); sections render identity, norms, guidelines, scratchpad and the run's turn count
+- Tools and prompt sections live in one extension (`src/extension.ts`); sections render identity, norms, guidelines and scratchpad. A request hook (`src/stable-prompt.ts`) keeps the leading system prompt fixed between compactions, sends later section changes as `<system-update>` messages, and ends each request with a `<run>` message giving the tool round and context size
 - Jetstream WebSocket consumer (raw WS, not `@atcute/jetstream` — partysocket doesn't fit DO lifecycle)
 - SQLite for Wisp's own tables (users, interactions, journal, notes_to_self, tracked_threads, blocks, state); Pi's tables use the `pi_` prefix
 - Scheduler: tick (60s: Jetstream reconnect, DM poll), reflection (6h), thinking (2h), timeline (90m), spontaneous post (one-shot, 3–6h), and Wisp's own alarms (one-shot `alarm` schedules set by `set_alarm`, delivered as steers with their text verbatim)
